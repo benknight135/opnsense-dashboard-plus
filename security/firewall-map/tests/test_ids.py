@@ -442,6 +442,172 @@ class CorrelationTest(unittest.TestCase):
             THREATS.record(db, {"94.154.43.203": {**entry, "disposition": "passed"}}, now=1100.0)
             self.assertEqual(THREATS.listing(db)["rows"][0]["disposition"], "passed")
 
+    def test_post_dnat_alert_matches_the_public_pf_tuple(self):
+        state = ("all tcp 192.168.40.59:443 (80.193.44.85:443) <- 80.94.95.40:52258 CLOSED:SYN_SENT\n"
+                 "   age 00:00:05, expires in 00:00:30, 1:0 pkts, 60:0 bytes\n   id: 0e creatorid: 02\n")
+        record = PF.parse_states(state)[0]
+        self.assertEqual((record["nat"]["address"], record["nat"]["port"], record["src"]["address"]),
+                         ("80.193.44.85", "443", "80.94.95.40"))
+        forwards = [{
+            "interface": "igc0", "protocols": {"tcp"}, "ports": [(443, 443)],
+            "target": "192.168.40.59", "target_port": "443", "description": "HTTPS",
+        }]
+        key = IDS.outside_key("tcp", "80.193.44.85", 443, "80.94.95.40", 52258)
+        match = {key: {
+            "kind": 1, "inside": "192.168.40.59", "inside_port": 443, "id": 14, "creator": 2,
+            "ambiguous": False, "age": 5, "bytes_in": 60, "bytes_out": 0, "remote_started": True,
+            "interface": "igc0", "rule": "https",
+        }}
+        correlator = IDS.Correlator()
+        correlator.forwards = forwards
+        correlator.interface_addresses = {"igc0": {"80.193.44.85"}}
+        correlator.observe_collector_matches(match, 1000.0)
+        alert = self.alert("80.94.95.40", 52258, "192.168.40.59", 443)
+        alert["action"] = "blocked"
+        correlator.add_alert(alert, 1000.0)
+        correlator.resolve_collector_matches(match, {"80.193.44.85"}, 1000.0)
+        self.assertEqual((correlator.flows[key]["kind"], correlator.flows[key]["connection"]["inside"]),
+                         ("current", "192.168.40.59:443"))
+        self.assertEqual(IDS.ips_dropped_states(correlator), {"80.94.95.40": 1})
+
+    def test_post_dnat_ips_drop_with_eve_port_different_from_syn_only_pf_state(self):
+        state_key = IDS.outside_key("tcp", "80.193.44.85", 80, "91.92.40.236", 44113)
+        match = {state_key: {
+            "kind": 1, "inside": "192.168.40.59", "inside_port": 80, "id": 14, "creator": 2,
+            "ambiguous": False, "age": 5, "bytes_in": 40, "bytes_out": 0, "remote_started": True,
+            "interface": "igc0", "rule": "http",
+        }}
+        correlator = IDS.Correlator()
+        correlator.forwards = [{
+            "interface": "igc0", "protocols": {"tcp"}, "ports": [(80, 80)],
+            "target": "192.168.40.59", "target_port": "80", "description": "HTTP",
+        }]
+        correlator.interface_addresses = {"igc0": {"80.193.44.85"}}
+        correlator.observe_collector_matches(match, 1000.0)
+        alert = self.alert("91.92.40.236", 53620, "192.168.40.59", 80)
+        alert["action"] = "blocked"
+        correlator.add_alert(alert, 1000.0)
+        correlator.resolve_collector_matches({}, {"80.193.44.85"}, 1000.0 + IDS.CORRELATION_RETRY_SECONDS + 1)
+
+        (flow,) = correlator.flows.values()
+        self.assertEqual((flow["kind"], flow["connection"]["inside"]), ("alert", "192.168.40.59:80"))
+        seen = {"91.92.40.236": {
+            "lists": ["AbuseIPDB blacklist"], "inbound": 1, "outbound": 0, "targets": [],
+            "inside": ["192.168.40.59"], "services": ["HTTP"], "bytes": 40, "youngest": 5,
+            "service_ports": {},
+        }}
+        seen = PRODUCTION_IDS.contain_ips_drops(seen, correlator)
+        self.assertEqual(seen["91.92.40.236"]["disposition"], "ips_dropped")
+
+    def test_ips_drop_does_not_override_an_unrelated_pf_state_for_same_remote(self):
+        correlator = IDS.Correlator()
+        state_key = IDS.outside_key("tcp", "1.2.3.163", 443, "162.217.103.70", 55000)
+        match = {state_key: {
+            "kind": 1, "inside": "192.168.30.52", "inside_port": 8443, "id": 10, "creator": 1,
+            "ambiguous": False, "age": 1, "bytes_in": 100, "bytes_out": 100, "remote_started": False,
+            "interface": "igb1", "rule": "https",
+        }}
+        correlator.observe_collector_matches(match, 1000.0)
+        alert = self.alert("1.2.3.163", 13526, "162.217.103.70", 443)
+        alert["action"] = "blocked"
+        correlator.add_alert(alert, 1000.0)
+        correlator.resolve_collector_matches({}, self.LOCAL, 1000.0 + IDS.CORRELATION_RETRY_SECONDS + 1)
+        seen = self.passed_entry(1)
+        PRODUCTION_IDS.contain_ips_drops(seen, correlator)
+        PRODUCTION_IDS.ips_drops(correlator, seen, 0.0)
+        self.assertEqual(seen["162.217.103.70"].get("disposition", "passed"), "passed")
+        self.assertIn(PRODUCTION_IDS.IDS_LIST, seen["162.217.103.70"]["lists"])
+
+    def test_mixed_success_and_ips_drop_keeps_passed_disposition_and_ids_evidence(self):
+        correlator = IDS.Correlator()
+        dropped_key = IDS.outside_key("tcp", "1.2.3.163", 443, "162.217.103.70", 55000)
+        success_key = IDS.outside_key("tcp", "1.2.3.163", 80, "162.217.103.70", 55001)
+        matches = {
+            dropped_key: {
+                "kind": 1, "inside": "192.168.30.52", "inside_port": 8443, "id": 10, "creator": 1,
+                "ambiguous": False, "age": 1, "bytes_in": 100, "bytes_out": 100, "remote_started": False,
+                "interface": "igb1", "rule": "https",
+            },
+            success_key: {
+                "kind": 1, "inside": "192.168.30.52", "inside_port": 8080, "id": 11, "creator": 1,
+                "ambiguous": False, "age": 1, "bytes_in": 100, "bytes_out": 100, "remote_started": False,
+                "interface": "igb1", "rule": "http",
+            },
+        }
+        correlator.observe_collector_matches(matches, 1000.0)
+        alert = self.alert("162.217.103.70", 55000, "1.2.3.163", 443)
+        alert["action"] = "blocked"
+        correlator.add_alert(alert, 1000.0)
+        correlator.resolve_collector_matches(matches, self.LOCAL, 1000.0)
+        seen = self.passed_entry(2)
+        PRODUCTION_IDS.contain_ips_drops(seen, correlator)
+        PRODUCTION_IDS.ips_drops(correlator, seen, 0.0)
+        self.assertEqual(seen["162.217.103.70"].get("disposition", "passed"), "passed")
+        self.assertIn(PRODUCTION_IDS.IDS_LIST, seen["162.217.103.70"]["lists"])
+
+    def test_post_dnat_unmatched_alert_is_an_ips_drop_and_does_not_need_pf_state(self):
+        correlator = IDS.Correlator()
+        correlator.forwards = [{
+            "interface": "igc0", "protocols": {"tcp"}, "ports": [(8443, 8443)],
+            "target": "192.168.40.59", "target_port": "443", "description": "Translated HTTPS",
+        }]
+        correlator.interface_addresses = {"igc0": {"80.193.44.85"}}
+        alert = self.alert("80.94.95.40", 52258, "192.168.40.59", 443)
+        alert["action"] = "blocked"
+        correlator.add_alert(alert, 1000.0)
+        correlator.resolve_collector_matches({}, {"80.193.44.85"}, 1000.0 + IDS.CORRELATION_RETRY_SECONDS + 1)
+        (flow,) = correlator.flows.values()
+        self.assertEqual((flow["kind"], flow["connection"]["public"], flow["connection"]["inside"]),
+                         ("alert", "80.193.44.85:8443", "192.168.40.59:443"))
+        entries = IDS.ips_drops(correlator, {}, 0.0)
+        self.assertEqual(entries["80.94.95.40"]["disposition"], "ips_dropped")
+        entry = entries["80.94.95.40"]
+        entry["connections"] = IDS.connection_summary("80.94.95.40", correlator, {}, {})
+        with tempfile.TemporaryDirectory() as directory:
+            db = THREATS.connect(os.path.join(directory, "threats.db"))
+            THREATS.record(db, entries, now=1000.0)
+            row = THREATS.listing(db, "ips_dropped")["rows"][0]
+            self.assertEqual((row["disposition"], row["got_through"], row["connections"][0]["ips_dropped"]),
+                             ("ips_dropped", False, True))
+
+    def test_post_dnat_candidates_are_not_ambiguous_across_wans_or_connections(self):
+        correlator = IDS.Correlator()
+        correlator.forwards = [
+            {"interface": "igc0", "protocols": {"tcp"}, "ports": [(443, 443)],
+             "target": "192.168.40.59", "target_port": "443", "description": ""},
+            {"interface": "igb0", "protocols": {"tcp"}, "ports": [(443, 443)],
+             "target": "192.168.1.20", "target_port": "443", "description": ""},
+        ]
+        correlator.interface_addresses = {"igc0": {"80.193.44.85"}, "igb0": {"203.0.113.10"}}
+        first = self.alert("80.94.95.40", 52258, "192.168.40.59", 443)
+        second = self.alert("80.94.95.40", 52259, "192.168.1.20", 443)
+        self.assertEqual(correlator.alert_keys(first, {"80.193.44.85"})[0][1], "80.193.44.85")
+        self.assertEqual(correlator.alert_keys(second, {"203.0.113.10"})[0][1], "203.0.113.10")
+        self.assertNotEqual(correlator.alert_keys(first, {"80.193.44.85"})[0][4],
+                            correlator.alert_keys(second, {"203.0.113.10"})[0][4])
+
+    def test_ambiguous_post_dnat_candidates_remain_unmatched(self):
+        correlator = IDS.Correlator()
+        correlator.forwards = [
+            {"interface": "igc0", "protocols": {"tcp"}, "ports": [(443, 443)],
+             "target": "192.168.40.59", "target_port": "443", "description": ""},
+            {"interface": "igb0", "protocols": {"tcp"}, "ports": [(443, 443)],
+             "target": "192.168.40.59", "target_port": "443", "description": ""},
+        ]
+        correlator.interface_addresses = {"igc0": {"80.193.44.85"}, "igb0": {"203.0.113.10"}}
+        alert = self.alert("80.94.95.40", 52258, "192.168.40.59", 443)
+        alert["action"] = "blocked"
+        correlator.add_alert(alert, 1000.0)
+        matches = {
+            key: {"kind": 1, "inside": "192.168.40.59", "inside_port": 443, "id": 1, "creator": 1,
+                  "ambiguous": False, "age": 1, "bytes_in": 1, "bytes_out": 0, "remote_started": True,
+                  "interface": "igc0", "rule": ""}
+            for key in correlator.alert_keys(alert, {"80.193.44.85"})
+        }
+        correlator.resolve_collector_matches(matches, {"80.193.44.85"}, 1000.0 + IDS.CORRELATION_RETRY_SECONDS + 1)
+        (flow,) = correlator.flows.values()
+        self.assertEqual((flow["kind"], correlator.stats["ambiguous"]), ("alert", 1))
+
     def test_ipv6_endpoints_keep_their_ports_apart(self):
         key = PF.outside_key("tcp", "2001:db8::1", "443", "2001:db8::2", "51234")
         connection = IDS.make_connection(key)

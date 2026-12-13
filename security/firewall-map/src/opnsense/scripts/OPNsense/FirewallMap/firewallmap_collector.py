@@ -734,6 +734,7 @@ class Collector:
             log_notice("settings changed: reloading them")
         if self._due("host", now, HOST_REFRESH_SECONDS):
             self.local_addresses, self.role, self.networks, self.interface_addresses = host_info()
+            self.correlator.interface_addresses = self.interface_addresses
             # the CARP addresses held as BACKUP (their flows are the master's, synchronized)
             self.carp_backup = carp_backup_addresses() if self.role else set()
             self.checked["host"] = now

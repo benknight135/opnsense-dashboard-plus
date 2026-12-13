@@ -284,6 +284,7 @@ def port_forwards(path=RULES_DEBUG, table_lookup=None):
                     if low.isdigit():
                         ports.append((int(low), int(high) if high.isdigit() else int(low)))
                 forwards.append({
+                    "interface": match["iface"],
                     "protocols": set(re.findall(r"tcp|udp", match["proto"])),
                     "ports": ports, "target": target, "target_port": match["tport"],
                     "description": (match["descr"] or "").strip(),
@@ -293,13 +294,15 @@ def port_forwards(path=RULES_DEBUG, table_lookup=None):
     return forwards
 
 
-def forward_target(forwards, protocol, port):
+def forward_target(forwards, protocol, port, target=None):
     """(inside host:port, rule description) a port forward sends this public port to, or (None, None)."""
     if not port or not str(port).isdigit():
         return None, None
     port = int(port)
     for forward in forwards or []:
-        if protocol in forward["protocols"] and any(low <= port <= high for low, high in forward["ports"]):
+        if (protocol in forward["protocols"]
+                and (target is None or forward["target"] == target)
+                and any(low <= port <= high for low, high in forward["ports"])):
             return host_port(forward["target"], forward["target_port"] or port), forward["description"]
     return None, None
 

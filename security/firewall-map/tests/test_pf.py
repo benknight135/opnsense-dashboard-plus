@@ -309,6 +309,19 @@ vlan03: flags=1008843<UP,BROADCAST,RUNNING> metric 0 mtu 1500
         self.assertEqual(LEASES.describe_inside("fd12:3456:789a:30::20", {}, networks,
                                                 {"vlan03": "VLAN30_IOT"})["interface"], "VLAN30_IOT")
 
+    def test_port_forward_keeps_interface_and_translated_ports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rules = os.path.join(directory, "rules.debug")
+            with open(rules, "w") as handle:
+                handle.write(
+                    "rdr on igc0 inet proto tcp from any to (igc0) port 8443 -> 192.168.40.59 port 443\n"
+                    "rdr on igb0 inet proto tcp from any to (igb0) port 80 -> 192.168.1.20 port 8080\n")
+            forwards = PF.port_forwards(rules)
+        self.assertEqual(
+            [(item["interface"], item["ports"], item["target"], item["target_port"]) for item in forwards],
+            [("igc0", [(8443, 8443)], "192.168.40.59", "443"),
+             ("igb0", [(80, 80)], "192.168.1.20", "8080")])
+
     def test_tracker_reports_inside_hosts_and_egress(self):
         tracker = REFERENCE.FlowTracker(smoothing=1.0)
         records = PF.parse_states(self.NAT_OUT)

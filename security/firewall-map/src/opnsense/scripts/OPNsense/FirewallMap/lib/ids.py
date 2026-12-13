@@ -132,6 +132,7 @@ class Correlator:
                       "ambiguous": 0, "no_ports": 0, "pending": 0}
         self.unmatched_samples = []
         self.forwards = []
+        self.interface_addresses = {}
         # Blocked attempts are kept in the order they were seen as long as the clock never went
         # back: expiring them then stops at the first entry still fresh
         self._newest = None
@@ -147,7 +148,7 @@ class Correlator:
         keys = dict.fromkeys(self.flows)
         for _received, alert in self.pending:
             if alert.get("src_port") and alert.get("dst_port"):
-                keys.setdefault(self.alert_key(alert, local_addresses, networks), None)
+                keys.update((key, None) for key in self.alert_keys(alert, local_addresses, networks))
         return list(keys)[:limit]
 
     def observe_collector_matches(self, matches, now, descriptions=None):
@@ -175,8 +176,13 @@ class Correlator:
         """Resolve pending IDS alerts using bounded collector tuple matches, then Python block policy."""
         still = []
         for received, alert in self.pending:
-            key = self.alert_key(alert, local_addresses, networks)
-            matched = matches.get(key)
+            candidates = self.alert_keys(alert, local_addresses, networks)
+            available = [(key, matches[key]) for key in candidates if key in matches]
+            key = available[0][0] if len(available) == 1 else None
+            matched = available[0][1] if len(available) == 1 else None
+            if len(available) > 1:
+                self.stats["ambiguous"] += 1
+            fallback = candidates[0] if len(candidates) == 1 else self.alert_key(alert, local_addresses, networks)
             if matched:
                 if matched["kind"] == 1:
                     kind = "ambiguous" if matched["ambiguous"] else "current"
@@ -190,16 +196,16 @@ class Correlator:
                         bytes_in=matched["bytes_in"], bytes_out=matched["bytes_out"], age=matched["age"],
                         rule=matched["rule"], interface=matched["interface"],
                         state=f"{matched['id']}/{matched['creator']}", decision="pass", source="state", seen=now)
-            elif key in self.blocked:
-                kind, connection = "blocked", self.blocked[key]
+            elif fallback in self.blocked:
+                key, kind, connection = fallback, "blocked", self.blocked[fallback]
             elif now - received < CORRELATION_RETRY_SECONDS:
                 still.append((received, alert))
                 continue
             else:
                 self.stats["unmatched"] += 1
                 self.unmatched_samples = (self.unmatched_samples + [{
-                    "time": alert["time"], "key": list(key), "signature": alert["signature"]}])[-20:]
-                kind, connection = "alert", self.alert_connection(key, alert, now)
+                    "time": alert["time"], "key": list(fallback), "signature": alert["signature"]}])[-20:]
+                key, kind, connection = fallback, "alert", self.alert_connection(fallback, alert, now)
             if kind != "alert":
                 self.stats[kind] += 1
             self._attach(key, kind, connection, alert, now)
@@ -252,6 +258,39 @@ class Correlator:
             return outside_key(alert["protocol"], src, alert["src_port"], dst, alert["dst_port"])
         return outside_key(alert["protocol"], dst, alert["dst_port"], src, alert["src_port"])
 
+    def alert_keys(self, alert, local_addresses, networks=None):
+        """Outside tuple candidates for an alert, including post-DNAT port forwards.
+
+        A translated alert can identify the inside endpoint and remote endpoint, but not the
+        public port when a forward translates it. Keep every exact candidate and let the PF
+        matcher disambiguate from the states it actually sees.
+        """
+        src, dst = alert["src"], alert["dst"]
+        translated = []
+        for forward in self.forwards or []:
+            if alert["protocol"] not in forward["protocols"]:
+                continue
+            target_port = alert["dst_port"] if dst == forward["target"] else alert["src_port"]
+            if dst == forward["target"] and str(alert["dst_port"]) == str(forward["target_port"] or alert["dst_port"]):
+                remote, remote_port = src, alert["src_port"]
+            elif (src == forward["target"]
+                  and str(alert["src_port"]) == str(forward["target_port"] or alert["src_port"])):
+                remote, remote_port = dst, alert["dst_port"]
+            else:
+                continue
+            addresses = self.interface_addresses.get(forward.get("interface"), ())
+            for public in addresses:
+                if (":" in public) != (":" in forward["target"]):
+                    continue
+                if not forward["target_port"] and not any(
+                        low <= int(target_port) <= high for low, high in forward["ports"]):
+                    continue
+                ports = [int(target_port)] if not forward["target_port"] else [
+                    port for low, high in forward["ports"] for port in range(low, high + 1)]
+                translated.extend(
+                    outside_key(alert["protocol"], public, port, remote, remote_port) for port in ports)
+        return list(dict.fromkeys(translated)) or [self.alert_key(alert, local_addresses, networks)]
+
     def alert_connection(self, key, alert, now):
         # who opened the connection, from Suricata's flow record (parse_alert), not from the
         # packet that raised the alert: on a server-to-client packet that is the server
@@ -259,7 +298,10 @@ class Correlator:
         flow = alert.get("flow") or {}
         # Suricata counts to_server/to_client; the map counts bytes from/to the remote side
         to_server, to_client = flow.get("bytes_toserver"), flow.get("bytes_toclient")
-        inside, description = forward_target(self.forwards, key[0], key[2]) if remote_started else (None, None)
+        target = alert["dst"] if any(alert["dst"] == forward.get("target") for forward in self.forwards) else (
+            alert["src"] if any(alert["src"] == forward.get("target") for forward in self.forwards) else None)
+        inside, description = (
+            forward_target(self.forwards, key[0], key[2], target=target) if remote_started else (None, None))
         started = flow.get("start")
         return make_connection(
             key, inside=inside, remote_started=remote_started,
@@ -693,17 +735,48 @@ def firewall_blocks(correlator, seen, since, blocklists=None, reputation=None, c
     return entries
 
 
+def _ips_dropped_state_keys(correlator):
+    """PF state keys whose connection has a blocked Suricata flow.
+
+    The remote port is not stable across the PF and EVE views of a translated connection.
+    Match it only after the protocol, remote address, inside endpoint and service side agree;
+    requiring one candidate prevents an alert from changing an unrelated state for the same
+    remote address.
+    """
+    dropped = set()
+    for flow_key, flow in correlator.flows.items():
+        if not any(item.get("action") == "blocked" for item in Correlator._alert_items(flow)):
+            continue
+        candidates = []
+        flow_connection = flow["connection"]
+        flow_inside = flow_connection.get("inside")
+        for state_key, state_connection in correlator.current.items():
+            if state_key[0] != flow_key[0] or state_key[3] != flow_key[3]:
+                continue
+            state_inside = state_connection.get("inside")
+            if flow_inside != state_inside:
+                continue
+            if flow_connection.get("remote_started"):
+                same_service = state_key[2] == flow_key[2]
+            else:
+                same_service = state_key[4] == flow_key[4]
+            if same_service:
+                candidates.append(state_key)
+        if len(candidates) == 1:
+            dropped.add(candidates[0])
+    return dropped
+
+
 def ips_dropped_states(correlator):
     """{remote address: open firewall states whose connection Suricata dropped (IPS)}.
 
     An inline IPS drops packets of a connection PF already passed (the handshake gets through,
-    the matching packet does not), so PF keeps a state for traffic Suricata stopped.
+    the matching packet does not), so PF keeps a state for traffic Suricata stopped. The stable
+    service-side tuple is used when EVE and PF disagree about a translated source port.
     """
     counts = {}
-    for key, flow in correlator.flows.items():
-        if key in correlator.current and any(
-                item.get("action") == "blocked" for item in Correlator._alert_items(flow)):
-            counts[key[3]] = counts.get(key[3], 0) + 1
+    for key in _ips_dropped_state_keys(correlator):
+        counts[key[3]] = counts.get(key[3], 0) + 1
     return counts
 
 
@@ -732,9 +805,14 @@ def ips_drops(correlator, seen, since, blocklists=None, reputation=None, crowdse
     entries = {}
     for key, flow in correlator.flows.items():
         remote = key[3]
-        if remote in seen or flow["last"] < since:
+        if flow["last"] < since:
             continue
         if not any(item.get("action") == "blocked" for item in Correlator._alert_items(flow)):
+            continue
+        existing = seen.get(remote)
+        if existing is not None:
+            if IDS_LIST not in existing["lists"]:
+                existing["lists"] = existing["lists"] + [IDS_LIST]
             continue
         connection = flow["connection"]
         inside = connection.get("inside")
