@@ -755,6 +755,38 @@ class CorrelationExpiryTest(unittest.TestCase):
 
 
 class ConnectionSelectionTest(unittest.TestCase):
+    def correlator_with_outcomes(self, dropped, total=7):
+        correlator = PRODUCTION_IDS.Correlator()
+        for number in range(total):
+            key = ("tcp", "1.2.3.163", str(1000 + number), "34.1.1.1", "443")
+            connection = PRODUCTION_IDS.make_connection(
+                key, decision="pass", remote_started=False, bytes_in=100, bytes_out=100)
+            correlator.current[key] = connection
+            if number < dropped:
+                correlator.flows[key] = {
+                    "key": key, "kind": "current", "connection": connection, "first": 1000.0,
+                    "last": 1000.0, "alerts": {"1": {"1": {
+                        "sid": 1, "signature": "test", "severity": 1, "count": 1, "action": "blocked",
+                    }}},
+                }
+        return correlator
+
+    def test_complete_outcome_evidence_is_not_display_truncated(self):
+        correlator = self.correlator_with_outcomes(6)
+        summary = PRODUCTION_IDS.connection_summary("34.1.1.1", correlator, {}, {}, wall=1000.0)
+        evidence = PRODUCTION_IDS.connection_evidence("34.1.1.1", correlator)
+        self.assertEqual(len(summary), PRODUCTION_IDS.MAX_SNAPSHOT_CONNECTIONS)
+        self.assertEqual((evidence["complete"], evidence["passed"], evidence["all_ips_dropped"]),
+                         (True, True, False))
+
+    def test_complete_all_dropped_evidence_survives_display_truncation(self):
+        correlator = self.correlator_with_outcomes(7)
+        summary = PRODUCTION_IDS.connection_summary("34.1.1.1", correlator, {}, {}, wall=1000.0)
+        evidence = PRODUCTION_IDS.connection_evidence("34.1.1.1", correlator)
+        self.assertEqual(len(summary), PRODUCTION_IDS.MAX_SNAPSHOT_CONNECTIONS)
+        self.assertEqual((evidence["complete"], evidence["passed"], evidence["all_ips_dropped"]),
+                         (True, False, True))
+
     def test_bounded_selection_matches_stable_full_ranking(self):
         for size in (0, 3, 6, 100):
             with self.subTest(size=size):

@@ -297,6 +297,69 @@ class ThreatQueueTest(unittest.TestCase):
             row = next(item for item in THREATS.listing(db, "all")["rows"] if item["address"] == "34.1.1.1")
             self.assertEqual((row["disposition"], row["got_through"]), ("ips_dropped", False))
 
+    def test_legacy_got_through_is_corrected_only_by_complete_drop_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = THREATS.connect(os.path.join(directory, "cache.db"))
+            entry = self.observe(self.INBOUND)["108.188.77.155"]
+            THREATS.record(db, {"108.188.77.155": {**entry, "connections": []}}, now=100.0)
+            data = json.loads(db.execute("SELECT data FROM threats WHERE address = ?",
+                                         ("108.188.77.155",)).fetchone()[0])
+            data["got_through"] = True
+            data.pop("connection_evidence", None)
+            db.execute("UPDATE threats SET data = ?, disposition = 'passed' WHERE address = ?",
+                       (json.dumps(data), "108.188.77.155"))
+
+            dropped = {"key": "drop", "decision": "pass", "ips_dropped": True, "seen": 200}
+            THREATS.record(db, {"108.188.77.155": {
+                **entry, "disposition": "passed", "connections": [dropped],
+                "connection_evidence": {"complete": True, "passed": False, "ips_dropped": True,
+                                        "unknown": False, "all_ips_dropped": True},
+            }}, now=200.0)
+            row = THREATS.listing(db, "all")["rows"][0]
+            self.assertEqual((row["disposition"], row["got_through"]), ("ips_dropped", False))
+
+            passed = {"key": "pass", "decision": "pass", "ips_dropped": False, "seen": 300}
+            THREATS.record(db, {"108.188.77.155": {
+                **entry, "disposition": "passed", "connections": [passed],
+                "connection_evidence": {"complete": True, "passed": True, "ips_dropped": False,
+                                        "unknown": False, "all_ips_dropped": False},
+            }}, now=300.0)
+            row = THREATS.listing(db, "all")["rows"][0]
+            self.assertEqual((row["disposition"], row["got_through"]), ("passed", True))
+
+    def test_insufficient_evidence_does_not_invent_a_new_outcome(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = THREATS.connect(os.path.join(directory, "cache.db"))
+            entry = self.observe(self.INBOUND)["108.188.77.155"]
+            THREATS.record(db, {"108.188.77.155": {**entry, "connections": []}}, now=100.0)
+            data = json.loads(db.execute("SELECT data FROM threats WHERE address = ?",
+                                         ("108.188.77.155",)).fetchone()[0])
+            data["got_through"] = True
+            db.execute("UPDATE threats SET data = ? WHERE address = ?", (json.dumps(data), "108.188.77.155"))
+            THREATS.record(db, {"108.188.77.155": {
+                **entry, "disposition": "passed", "connections": [],
+                "connection_evidence": {"complete": False, "passed": False, "ips_dropped": False,
+                                        "unknown": True, "all_ips_dropped": False},
+            }}, now=200.0)
+            row = THREATS.listing(db, "all")["rows"][0]
+            self.assertEqual((row["disposition"], row["got_through"]), ("passed", True))
+
+    def test_full_evidence_prevents_a_passed_connection_hidden_by_summary_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = THREATS.connect(os.path.join(directory, "cache.db"))
+            entry = self.observe(self.INBOUND)["108.188.77.155"]
+            connections = [
+                {"key": f"drop{number}", "decision": "pass", "ips_dropped": True, "seen": 100}
+                for number in range(6)
+            ] + [{"key": "pass", "decision": "pass", "ips_dropped": False, "seen": 100}]
+            THREATS.record(db, {"108.188.77.155": {
+                **entry, "disposition": "passed", "connections": connections[:6],
+                "connection_evidence": {"complete": True, "passed": True, "ips_dropped": True,
+                                        "unknown": False, "all_ips_dropped": False},
+            }}, now=100.0)
+            row = THREATS.listing(db, "all")["rows"][0]
+            self.assertEqual((row["disposition"], row["got_through"]), ("passed", True))
+
     def test_rows_misfiled_as_passed_before_the_fix_become_ips_drops(self):
         # issue #7: before 0.65 an open PF state filed an address as passed even when
         # Suricata's IPS dropped the connection

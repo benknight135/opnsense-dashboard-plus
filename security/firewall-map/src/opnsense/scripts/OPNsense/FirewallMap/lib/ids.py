@@ -703,6 +703,34 @@ def connection_summary(address, correlator, names, interfaces, wall=None, index=
                      key=lambda item: (not item["ids"], -((item["bytes_in"] or 0) + (item["bytes_out"] or 0))))
 
 
+def connection_evidence(address, correlator, index=None):
+    """Complete outcome evidence for one address, without the display connection limit."""
+    keys = (index if index is not None else connection_keys(correlator)).get(address, [])
+    dropped_states = _ips_dropped_state_keys(correlator)
+    passed = dropped = unknown = False
+    for key in keys:
+        connection = correlator.current.get(key) or (correlator.flows.get(key) or {}).get("connection") \
+            or correlator.blocked[key]
+        ips_dropped = key in dropped_states
+        flow = correlator.flows.get(key)
+        if flow:
+            ips_dropped = ips_dropped or any(
+                item.get("action") == "blocked" for item in Correlator._alert_items(flow))
+        if connection.get("decision") == "pass" and not ips_dropped:
+            passed = True
+        elif ips_dropped:
+            dropped = True
+        else:
+            unknown = True
+    return {
+        "complete": bool(keys),
+        "passed": passed,
+        "ips_dropped": dropped,
+        "unknown": unknown,
+        "all_ips_dropped": bool(keys) and dropped and not passed and not unknown,
+    }
+
+
 def firewall_blocks(correlator, seen, since, blocklists=None, reputation=None, crowdsec=None):
     """Flagged sources PF blocked since the last history recording."""
     entries = {}

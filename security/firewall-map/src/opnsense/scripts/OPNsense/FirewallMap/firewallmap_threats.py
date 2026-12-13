@@ -251,8 +251,11 @@ def _record(db, seen, now):
         if disposition not in DISPOSITIONS:
             disposition = "passed"
         connections = entry.get("connections") or []
-        through = _got_through(connections, disposition == "passed")
-        if disposition == "passed" and connections and not through and _only_ips_dropped(entry):
+        explicit_evidence = isinstance(entry.get("connection_evidence"), dict)
+        evidence = _connection_evidence(entry)
+        through = (evidence["passed"] if evidence["complete"]
+                   else _got_through(connections, disposition == "passed"))
+        if disposition == "passed" and evidence["all_ips_dropped"] and not evidence["passed"]:
             disposition = "ips_dropped"
         if row is None:
             data = {**entry, "inbound": entry["inbound"] > 0, "outbound": entry["outbound"] > 0,
@@ -262,6 +265,7 @@ def _record(db, seen, now):
             data.pop("status_hint", None)
             data.pop("disposition", None)
             data["got_through"] = through
+            data["connection_evidence"] = evidence
             status = "new"
             data["connections"] = merge_connections([], entry.get("connections") or [])
             data["remote"] = entry.get("remote") or {}
@@ -276,13 +280,28 @@ def _record(db, seen, now):
         except ValueError:
             data = {}
         stored = row[3] or "passed"
+        previous_evidence = _connection_evidence(data)
+        reliable_pass = previous_evidence["passed"] or evidence["passed"]
         # Some traffic of the address got through. Rows recorded before 0.65 have no flag:
         # those filed as passed although every passed connection they kept was dropped by
         # Suricata's IPS (PF passed the handshake) are taken as IPS drops (issue #7).
-        through = data.get("got_through", not _only_ips_dropped(data)) or through
+        if not explicit_evidence and not connections and disposition == "passed":
+            reliable_pass = True
+            through = True
+        else:
+            through = reliable_pass or (
+                data.get("got_through", not _only_ips_dropped(data))
+                if not evidence["all_ips_dropped"] else False)
         if stored == "passed" and not through:
             stored = "ips_dropped"
         data["got_through"] = through
+        data["connection_evidence"] = {
+            "complete": evidence["complete"],
+            "passed": reliable_pass,
+            "ips_dropped": evidence["ips_dropped"],
+            "unknown": evidence["unknown"],
+            "all_ips_dropped": evidence["all_ips_dropped"],
+        }
         # a blocked attempt from an address that once got through adds its facts after the ones
         # that got through, so the bounded lists (and the card's headline) keep the passed traffic
         weaker = rank.get(disposition, -1) < rank.get(stored, -1)
@@ -321,6 +340,30 @@ def _only_ips_dropped(data):
     connections = data.get("connections") or []
     relevant = [item for item in connections if item.get("decision") == "pass" or item.get("ips_dropped")]
     return bool(relevant) and all(item.get("ips_dropped") for item in relevant)
+
+
+def _connection_evidence(data):
+    """Normalize complete collector evidence, or conservatively derive visible evidence."""
+    evidence = data.get("connection_evidence")
+    if isinstance(evidence, dict):
+        return {
+            "complete": bool(evidence.get("complete")),
+            "passed": bool(evidence.get("passed")),
+            "ips_dropped": bool(evidence.get("ips_dropped")),
+            "unknown": bool(evidence.get("unknown")),
+            "all_ips_dropped": bool(evidence.get("all_ips_dropped")),
+        }
+    connections = data.get("connections") or []
+    passed = any(item.get("decision") == "pass" and not item.get("ips_dropped") for item in connections)
+    dropped = any(item.get("ips_dropped") for item in connections)
+    unknown = any(item.get("decision") != "pass" and not item.get("ips_dropped") for item in connections)
+    return {
+        "complete": bool(connections),
+        "passed": passed,
+        "ips_dropped": dropped,
+        "unknown": unknown,
+        "all_ips_dropped": bool(connections) and dropped and not passed and not unknown,
+    }
 
 
 def _got_through(connections, fallback):

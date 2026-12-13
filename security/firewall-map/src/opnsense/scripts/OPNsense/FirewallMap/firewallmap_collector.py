@@ -83,7 +83,8 @@ from lib.common import (
 from lib.crowdsec import CrowdSec, LOCAL_LIST as CROWDSEC_LOCAL_LIST
 from lib.config import interface_names, ranking_profiles as configured_profiles, settings, topology, widget_in_use
 from lib.ids import (
-    ALERT_BACKLOG_BYTES, EVE_LOG, AlertTracker, Correlator, alert_summary, connection_keys, connection_summary, firewall_blocks,
+    ALERT_BACKLOG_BYTES, EVE_LOG, AlertTracker, Correlator, alert_summary, connection_evidence, connection_keys,
+    connection_summary, firewall_blocks,
     contain_ips_drops, ips_drops,
 )
 from lib.leases import (
@@ -497,6 +498,7 @@ class ThreatRecorder:
                     entry["crowdsec"] = {key: ban[key] for key in ("reason", "origin", "type", "until")}
                 entry["connections"] = connection_summary(address, correlator, names, collector.interfaces,
                                                           index=index)
+                entry["connection_evidence"] = connection_evidence(address, correlator, index=index)
             threats.record(self.db, seen)
             # hourly by age; at once when a burst of flagged addresses overfills history
             over = self.db.execute("SELECT count(*) FROM threats").fetchone()[0] > threats.KEEP_ROWS + threats.KEEP_TOUCHED
