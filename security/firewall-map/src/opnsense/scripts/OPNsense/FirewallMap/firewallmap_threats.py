@@ -104,7 +104,12 @@ def refile_ips_drops(db):
             data = json.loads(data)
         except (TypeError, ValueError):
             continue
-        if isinstance(data, dict) and "got_through" not in data and _only_ips_dropped(data):
+        if not isinstance(data, dict) or "got_through" in data:
+            continue
+        evidence = data.get("connection_evidence")
+        if isinstance(evidence, dict) and "aggregate_states" not in evidence:
+            continue
+        if _only_ips_dropped(data):
             rows.append((address,))
     if rows:
         db.executemany("UPDATE threats SET disposition = 'ips_dropped' WHERE address = ?", rows)
@@ -253,7 +258,7 @@ def _record(db, seen, now):
         connections = entry.get("connections") or []
         explicit_evidence = isinstance(entry.get("connection_evidence"), dict)
         evidence = _connection_evidence(entry)
-        through = (evidence["passed"] if explicit_evidence
+        through = (evidence["passed"] or evidence["aggregate_passed"] if explicit_evidence
                    else _got_through(connections, disposition == "passed"))
         if disposition == "passed" and evidence["all_ips_dropped"] and not evidence["passed"]:
             disposition = "ips_dropped"
@@ -301,6 +306,12 @@ def _record(db, seen, now):
             "ips_dropped": evidence["ips_dropped"],
             "unknown": evidence["unknown"],
             "attribution_incomplete": evidence["attribution_incomplete"],
+            "correlated_complete": evidence["correlated_complete"],
+            "correlated_keys": evidence["correlated_keys"],
+            "aggregate_states": evidence["aggregate_states"],
+            "dropped_states": evidence["dropped_states"],
+            "aggregate_complete": evidence["aggregate_complete"],
+            "aggregate_passed": evidence["aggregate_passed"],
             "all_ips_dropped": evidence["all_ips_dropped"],
         }
         # a blocked attempt from an address that once got through adds its facts after the ones
@@ -338,11 +349,17 @@ def _record(db, seen, now):
 
 def _only_ips_dropped(data):
     """True when every connection with outcome evidence was dropped by Suricata."""
+    evidence = data.get("connection_evidence")
+    if isinstance(evidence, dict):
+        return bool(evidence.get("complete") and evidence.get("all_ips_dropped")
+                    and not evidence.get("unknown") and not evidence.get("attribution_incomplete"))
     connections = data.get("connections") or []
+    if not connections or len(connections) >= MAX_CONNECTIONS:
+        return False
     if any(item.get("attribution_incomplete") for item in connections):
         return False
     relevant = [item for item in connections if item.get("decision") == "pass" or item.get("ips_dropped")]
-    return bool(relevant) and all(item.get("ips_dropped") for item in relevant)
+    return bool(relevant) and len(relevant) == len(connections) and all(item.get("ips_dropped") for item in relevant)
 
 
 def _connection_evidence(data):
@@ -354,10 +371,16 @@ def _connection_evidence(data):
         complete = bool(evidence.get("complete")) and not unknown and not attribution_incomplete
         return {
             "complete": complete,
+            "correlated_complete": bool(evidence.get("correlated_complete", complete)),
+            "correlated_keys": int(evidence.get("correlated_keys", 0) or 0),
             "passed": bool(evidence.get("passed")),
             "ips_dropped": bool(evidence.get("ips_dropped")),
             "unknown": unknown,
             "attribution_incomplete": attribution_incomplete,
+            "aggregate_states": evidence.get("aggregate_states"),
+            "dropped_states": int(evidence.get("dropped_states", 0) or 0),
+            "aggregate_complete": evidence.get("aggregate_complete"),
+            "aggregate_passed": bool(evidence.get("aggregate_passed")),
             "all_ips_dropped": bool(evidence.get("all_ips_dropped")) and complete,
         }
     connections = data.get("connections") or []
@@ -369,10 +392,16 @@ def _connection_evidence(data):
         item.get("decision") != "pass" and not item.get("ips_dropped") for item in connections)
     return {
         "complete": bool(connections) and not unknown,
+        "correlated_complete": bool(connections) and not unknown,
+        "correlated_keys": len(connections),
         "passed": passed,
         "ips_dropped": dropped,
         "unknown": unknown,
         "attribution_incomplete": attribution_incomplete,
+        "aggregate_states": None,
+        "dropped_states": sum(1 for item in connections if item.get("ips_dropped")),
+        "aggregate_complete": None,
+        "aggregate_passed": False,
         "all_ips_dropped": bool(connections) and dropped and not passed and not unknown,
     }
 

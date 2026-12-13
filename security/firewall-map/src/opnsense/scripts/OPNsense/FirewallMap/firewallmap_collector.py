@@ -484,7 +484,14 @@ class ThreatRecorder:
                 return threat_lists_for(address, blocklists, reputation, correlator, collector.crowdsec)
 
             dropped_states = ips_dropped_state_keys(correlator)
-            seen = contain_ips_drops(threats.observe_aggregates(sample, lists_for), correlator, dropped_states)
+            quality = sample.get("quality") or {}
+            aggregate_complete = (
+                quality.get("discovery", "exact") == "exact"
+                and quality.get("attribution", "exact") == "exact"
+                and not sample.get("skipped")
+            )
+            seen = contain_ips_drops(threats.observe_aggregates(sample, lists_for), correlator, dropped_states,
+                                     aggregate_complete)
             seen.update(ips_drops(correlator, seen, self.last_wall, blocklists, reputation, collector.crowdsec))
             seen.update(firewall_blocks(correlator, seen, self.last_wall, blocklists, reputation, collector.crowdsec))
             if collector.geo is not None and seen:
@@ -500,7 +507,11 @@ class ThreatRecorder:
                 entry["connections"] = connection_summary(address, correlator, names, collector.interfaces,
                                                           index=index, dropped_states=dropped_states)
                 entry["connection_evidence"] = connection_evidence(
-                    address, correlator, index=index, dropped_states=dropped_states)
+                    address, correlator, index=index, dropped_states=dropped_states,
+                    aggregate_states=entry["inbound"] + entry["outbound"],
+                    aggregate_complete=aggregate_complete)
+                if entry["connection_evidence"].get("aggregate_passed"):
+                    entry["connection_evidence"]["passed"] = True
             threats.record(self.db, seen)
             # hourly by age; at once when a burst of flagged addresses overfills history
             over = self.db.execute("SELECT count(*) FROM threats").fetchone()[0] > threats.KEEP_ROWS + threats.KEEP_TOUCHED

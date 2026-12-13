@@ -818,6 +818,39 @@ class ConnectionSelectionTest(unittest.TestCase):
         self.assertEqual((evidence["complete"], evidence["passed"], evidence["all_ips_dropped"]),
                          (True, False, True))
 
+    def test_aggregate_coverage_is_separate_from_correlator_subset(self):
+        correlator = self.correlator_with_outcomes(1, total=1)
+        dropped_states = PRODUCTION_IDS.ips_dropped_state_keys(correlator)
+        evidence = PRODUCTION_IDS.connection_evidence(
+            "34.1.1.1", correlator, dropped_states=dropped_states,
+            aggregate_states=2, aggregate_complete=True)
+        self.assertEqual((evidence["dropped_states"], evidence["aggregate_states"],
+                          evidence["all_ips_dropped"]), (1, 2, False))
+
+    def test_incomplete_pf_aggregate_cannot_claim_all_states_dropped(self):
+        correlator = self.correlator_with_outcomes(1, total=1)
+        dropped_states = PRODUCTION_IDS.ips_dropped_state_keys(correlator)
+        evidence = PRODUCTION_IDS.connection_evidence(
+            "34.1.1.1", correlator, dropped_states=dropped_states,
+            aggregate_states=1, aggregate_complete=False)
+        self.assertFalse(evidence["all_ips_dropped"])
+
+    def test_incomplete_current_and_recent_states_are_not_definitive_drops(self):
+        correlator = self.correlator_with_outcomes(1, total=1)
+        key = next(iter(correlator.current))
+        correlator.current[key]["attribution_incomplete"] = True
+        self.assertEqual(PRODUCTION_IDS.ips_dropped_state_keys(correlator), set())
+
+        recent = PRODUCTION_IDS.Correlator()
+        connection = PRODUCTION_IDS.make_connection(key, decision="pass", attribution_incomplete=True)
+        recent.flows[key] = {
+            "key": key, "kind": "recent", "connection": connection, "first": 1000.0,
+            "last": 1000.0, "alerts": {"1": {"1": {
+                "sid": 1, "signature": "test", "severity": 1, "count": 1, "action": "blocked",
+            }}},
+        }
+        self.assertEqual(PRODUCTION_IDS.ips_dropped_state_keys(recent), set())
+
     def test_incomplete_attribution_is_not_definitive_evidence(self):
         correlator = self.correlator_with_outcomes(1, total=1)
         key = next(iter(correlator.current))

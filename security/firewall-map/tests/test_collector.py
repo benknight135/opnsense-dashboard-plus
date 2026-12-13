@@ -976,8 +976,10 @@ class ThreatRecorderTest(unittest.TestCase):
                 sample = self.collector_sample(records)
                 recorder.update(sample, collector, now=0.0)
                 recorder.update(sample, collector, now=1.0)  # within the recording interval: skipped
+                recorder.update(sample, collector, now=COLLECTOR.THREAT_RECORD_SECONDS)
             (row,) = THREATS.listing(THREATS.connect(os.path.join(directory, "queue.db")))["rows"]
-            self.assertEqual((row["address"], row["samples"], row["lists"]), ("45.56.79.53", 1, ["Test list"]))
+            self.assertEqual((row["address"], row["samples"], row["lists"], row["disposition"], row["got_through"]),
+                             ("45.56.79.53", 2, ["Test list"], "passed", True))
             self.assertEqual(row["remote"]["hostname"], "scanner.example")
             self.assertEqual(row["remote"]["org"], "Example")
 

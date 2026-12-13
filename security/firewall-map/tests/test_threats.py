@@ -297,6 +297,69 @@ class ThreatQueueTest(unittest.TestCase):
             row = next(item for item in THREATS.listing(db, "all")["rows"] if item["address"] == "34.1.1.1")
             self.assertEqual((row["disposition"], row["got_through"]), ("ips_dropped", False))
 
+    def test_pf_aggregate_controls_address_level_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = THREATS.connect(os.path.join(directory, "cache.db"))
+            entry = self.observe(self.INBOUND)["108.188.77.155"]
+            base = {
+                "complete": True, "passed": False, "ips_dropped": True, "unknown": False,
+                "attribution_incomplete": False, "correlated_complete": True, "correlated_keys": 1,
+                "aggregate_states": 2, "dropped_states": 1, "aggregate_complete": True,
+                "aggregate_passed": False, "all_ips_dropped": False,
+            }
+            THREATS.record(db, {"108.188.77.155": {
+                **entry, "disposition": "passed", "connections": [{"key": "drop", "ips_dropped": True}],
+                "connection_evidence": base,
+            }}, now=100.0)
+            row = THREATS.listing(db, "all")["rows"][0]
+            self.assertEqual((row["disposition"], row["got_through"]), ("passed", False))
+
+            base["aggregate_states"] = 1
+            base["dropped_states"] = 1
+            base["all_ips_dropped"] = True
+            THREATS.record(db, {"108.188.77.155": {
+                **entry, "disposition": "passed", "connections": [{"key": "drop", "ips_dropped": True}],
+                "connection_evidence": base,
+            }}, now=200.0)
+            row = THREATS.listing(db, "all")["rows"][0]
+            self.assertEqual((row["disposition"], row["got_through"]), ("ips_dropped", False))
+
+    def test_pf_pass_without_ids_keys_remains_passed_across_cycles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = THREATS.connect(os.path.join(directory, "cache.db"))
+            entry = self.observe(self.INBOUND)["108.188.77.155"]
+            evidence = {
+                "complete": False, "passed": True, "ips_dropped": False, "unknown": False,
+                "attribution_incomplete": False, "correlated_complete": False, "correlated_keys": 0,
+                "aggregate_states": 1, "dropped_states": 0, "aggregate_complete": True,
+                "aggregate_passed": True, "all_ips_dropped": False,
+            }
+            for now in (100.0, 200.0, 300.0):
+                THREATS.record(db, {"108.188.77.155": {
+                    **entry, "disposition": "passed", "connections": [],
+                    "connection_evidence": evidence,
+                }}, now=now)
+                row = THREATS.listing(db, "all")["rows"][0]
+                self.assertEqual((row["disposition"], row["got_through"]), ("passed", True))
+
+    def test_legacy_bounded_history_is_not_migrated_as_complete(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = THREATS.connect(os.path.join(directory, "cache.db"))
+            entry = self.observe(self.INBOUND)["108.188.77.155"]
+            connections = [{"key": str(number), "decision": "pass", "ips_dropped": True}
+                           for number in range(THREATS.MAX_CONNECTIONS)]
+            THREATS.record(db, {"108.188.77.155": {
+                **entry, "connections": connections,
+            }}, now=100.0)
+            data = json.loads(db.execute("SELECT data FROM threats WHERE address = ?",
+                                         ("108.188.77.155",)).fetchone()[0])
+            data.pop("got_through", None)
+            data.pop("connection_evidence", None)
+            db.execute("UPDATE threats SET data = ?, disposition = 'passed' WHERE address = ?",
+                       (json.dumps(data), "108.188.77.155"))
+            THREATS.refile_ips_drops(db)
+            self.assertEqual(THREATS.listing(db, "all")["rows"][0]["disposition"], "passed")
+
     def test_incomplete_pf_attribution_is_not_definitive(self):
         with tempfile.TemporaryDirectory() as directory:
             db = THREATS.connect(os.path.join(directory, "cache.db"))
@@ -413,6 +476,7 @@ class ThreatQueueTest(unittest.TestCase):
                 (data,) = db.execute("SELECT data FROM threats WHERE address = ?", (address,)).fetchone()
                 data = json.loads(data)
                 data.pop("got_through")
+                data.pop("connection_evidence", None)
                 db.execute("UPDATE threats SET data = ? WHERE address = ?", (json.dumps(data), address))
             db.execute("PRAGMA user_version = 1")
             db.close()

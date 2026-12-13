@@ -709,8 +709,9 @@ def connection_summary(address, correlator, names, interfaces, wall=None, index=
                      key=lambda item: (not item["ids"], -((item["bytes_in"] or 0) + (item["bytes_out"] or 0))))
 
 
-def connection_evidence(address, correlator, index=None, dropped_states=None):
-    """Complete outcome evidence for one address, without the display connection limit."""
+def connection_evidence(address, correlator, index=None, dropped_states=None,
+                        aggregate_states=None, aggregate_complete=True):
+    """Outcome evidence for correlated connections and, when supplied, PF aggregate coverage."""
     keys = (index if index is not None else connection_keys(correlator)).get(address, [])
     if dropped_states is None:
         dropped_states = ips_dropped_state_keys(correlator)
@@ -735,13 +736,26 @@ def connection_evidence(address, correlator, index=None, dropped_states=None):
             dropped = True
         else:
             unknown = True
+    dropped_count = sum(1 for key in dropped_states if key[3] == address)
+    correlated_complete = bool(keys) and not unknown
+    all_ips_dropped = bool(keys) and dropped and not passed and not unknown
+    aggregate_passed = aggregate_states is not None and aggregate_states > 0 and not keys and aggregate_complete
+    if aggregate_states is not None:
+        all_ips_dropped = (aggregate_states > 0 and aggregate_complete
+                           and dropped_count >= aggregate_states)
     return {
-        "complete": bool(keys) and not unknown,
+        "complete": correlated_complete,
+        "correlated_complete": correlated_complete,
+        "correlated_keys": len(keys),
         "passed": passed,
         "ips_dropped": dropped,
         "unknown": unknown,
         "attribution_incomplete": attribution_incomplete,
-        "all_ips_dropped": bool(keys) and dropped and not passed and not unknown,
+        "aggregate_states": aggregate_states,
+        "dropped_states": dropped_count,
+        "aggregate_complete": aggregate_complete if aggregate_states is not None else None,
+        "aggregate_passed": aggregate_passed,
+        "all_ips_dropped": all_ips_dropped,
     }
 
 
@@ -790,18 +804,24 @@ def _ips_dropped_state_keys(correlator):
     dropped = set()
     states = dict(correlator.current)
     for key, flow in correlator.flows.items():
-        if flow["kind"] in ("current", "ambiguous", "recent") and flow["connection"].get("decision") == "pass":
+        if (flow["kind"] in ("current", "recent")
+                and flow["connection"].get("decision") == "pass"
+                and not flow["connection"].get("attribution_incomplete")):
             states.setdefault(key, flow["connection"])
     for flow_key, flow in correlator.flows.items():
         if not any(item.get("action") == "blocked" for item in Correlator._alert_items(flow)):
             continue
         candidates = []
         flow_connection = flow["connection"]
+        if flow_connection.get("attribution_incomplete"):
+            continue
         flow_inside = flow_connection.get("inside")
         for state_key, state_connection in states.items():
             if state_key[0] != flow_key[0] or state_key[3] != flow_key[3]:
                 continue
             state_inside = state_connection.get("inside")
+            if state_connection.get("attribution_incomplete") or state_key in correlator.ambiguous_keys:
+                continue
             if flow_inside and flow_inside != state_inside:
                 continue
             if flow_connection.get("remote_started"):
@@ -837,7 +857,7 @@ def ips_dropped_states(correlator, dropped_states=None):
     return counts
 
 
-def contain_ips_drops(seen, correlator, dropped_states=None):
+def contain_ips_drops(seen, correlator, dropped_states=None, aggregate_complete=True):
     """Passed entries whose every open state is a connection Suricata dropped become IPS drops.
 
     `seen` comes from the collector's per-remote summary, which counts every PF state as passed;
@@ -846,7 +866,8 @@ def contain_ips_drops(seen, correlator, dropped_states=None):
     dropped = ips_dropped_states(correlator, dropped_states)
     for address, entry in seen.items():
         states = entry["inbound"] + entry["outbound"]
-        if entry.get("disposition", "passed") == "passed" and states and dropped.get(address, 0) >= states:
+        if (entry.get("disposition", "passed") == "passed" and states and aggregate_complete
+                and dropped.get(address, 0) >= states):
             entry["disposition"] = "ips_dropped"
             if IDS_LIST not in entry["lists"]:
                 entry["lists"] = entry["lists"] + [IDS_LIST]
