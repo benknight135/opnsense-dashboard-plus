@@ -266,14 +266,17 @@ class CorrelationTest(unittest.TestCase):
         correlator.observe_collector_matches(match, 1002.0)
         correlator.resolve_collector_matches(match, self.LOCAL, 1002.0)
         self.assertEqual(PRODUCTION_IDS.ips_dropped_states(correlator), {"162.217.103.70": 1})
-        (entry,) = PRODUCTION_IDS.contain_ips_drops(self.passed_entry(1), correlator).values()
+        (entry,) = PRODUCTION_IDS.contain_ips_drops(self.passed_entry(1), correlator,
+                                                    aggregate_complete=True).values()
         self.assertEqual((entry["disposition"], entry["lists"]), ("ips_dropped", ["AbuseIPDB blacklist", "Suricata IDS"]))
         # another state of the address, which Suricata did not drop: some traffic got through
-        (entry,) = PRODUCTION_IDS.contain_ips_drops(self.passed_entry(2), correlator).values()
+        (entry,) = PRODUCTION_IDS.contain_ips_drops(self.passed_entry(2), correlator,
+                                                    aggregate_complete=True).values()
         self.assertNotIn("disposition", entry)
         # an alert Suricata only logged leaves the address passed
         correlator.flows[key]["alerts"]["1"][1]["action"] = "allowed"
-        (entry,) = PRODUCTION_IDS.contain_ips_drops(self.passed_entry(1), correlator).values()
+        (entry,) = PRODUCTION_IDS.contain_ips_drops(self.passed_entry(1), correlator,
+                                                    aggregate_complete=True).values()
         self.assertNotIn("disposition", entry)
         # a closed connection is no longer one of the address's states
         correlator.flows[key]["alerts"]["1"][1]["action"] = "blocked"
@@ -496,7 +499,7 @@ class CorrelationTest(unittest.TestCase):
             "inside": ["192.168.40.59"], "services": ["HTTP"], "bytes": 40, "youngest": 5,
             "service_ports": {},
         }}
-        seen = PRODUCTION_IDS.contain_ips_drops(seen, correlator)
+        seen = PRODUCTION_IDS.contain_ips_drops(seen, correlator, aggregate_complete=True)
         self.assertEqual(seen["91.92.40.236"]["disposition"], "ips_dropped")
 
     def test_unmatched_blocked_alert_marks_unique_pf_state_as_dropped(self):
@@ -524,7 +527,7 @@ class CorrelationTest(unittest.TestCase):
         self.assertEqual(IDS.ips_dropped_states(correlator), {"57.129.119.189": 1})
         self.assertTrue(any(item["key"] == "|".join(state_key) and item["ips_dropped"]
                             for item in seen["57.129.119.189"]["connections"]))
-        seen = PRODUCTION_IDS.contain_ips_drops(seen, correlator)
+        seen = PRODUCTION_IDS.contain_ips_drops(seen, correlator, aggregate_complete=True)
         self.assertEqual(seen["57.129.119.189"]["disposition"], "ips_dropped")
 
     def test_recent_collector_match_marks_unmatched_blocked_alert_as_dropped(self):
@@ -587,7 +590,7 @@ class CorrelationTest(unittest.TestCase):
         correlator.add_alert(alert, 1000.0)
         correlator.resolve_collector_matches({}, self.LOCAL, 1000.0 + IDS.CORRELATION_RETRY_SECONDS + 1)
         seen = self.passed_entry(1)
-        PRODUCTION_IDS.contain_ips_drops(seen, correlator)
+        PRODUCTION_IDS.contain_ips_drops(seen, correlator, aggregate_complete=True)
         PRODUCTION_IDS.ips_drops(correlator, seen, 0.0)
         self.assertEqual(seen["162.217.103.70"].get("disposition", "passed"), "passed")
         self.assertIn(PRODUCTION_IDS.IDS_LIST, seen["162.217.103.70"]["lists"])
@@ -614,7 +617,7 @@ class CorrelationTest(unittest.TestCase):
         correlator.add_alert(alert, 1000.0)
         correlator.resolve_collector_matches(matches, self.LOCAL, 1000.0)
         seen = self.passed_entry(2)
-        PRODUCTION_IDS.contain_ips_drops(seen, correlator)
+        PRODUCTION_IDS.contain_ips_drops(seen, correlator, aggregate_complete=True)
         PRODUCTION_IDS.ips_drops(correlator, seen, 0.0)
         self.assertEqual(seen["162.217.103.70"].get("disposition", "passed"), "passed")
         self.assertIn(PRODUCTION_IDS.IDS_LIST, seen["162.217.103.70"]["lists"])
@@ -850,6 +853,50 @@ class ConnectionSelectionTest(unittest.TestCase):
             }}},
         }
         self.assertEqual(PRODUCTION_IDS.ips_dropped_state_keys(recent), set())
+
+    def test_recent_drop_does_not_count_against_current_aggregate(self):
+        correlator = PRODUCTION_IDS.Correlator()
+        recent_key = ("tcp", "1.2.3.163", "443", "34.1.1.1", "55000")
+        current_key = ("tcp", "1.2.3.163", "443", "34.1.1.1", "55001")
+        recent_connection = PRODUCTION_IDS.make_connection(
+            recent_key, decision="pass", remote_started=False, inside="192.168.1.2:443")
+        current_connection = PRODUCTION_IDS.make_connection(
+            current_key, decision="pass", remote_started=False, inside="192.168.1.2:443")
+        correlator.current[current_key] = current_connection
+        correlator.flows[recent_key] = {
+            "key": recent_key, "kind": "recent", "connection": recent_connection,
+            "first": 1000.0, "last": 1000.0,
+            "alerts": {"1": {"1": {"sid": 1, "signature": "test", "severity": 1,
+                                   "count": 1, "action": "blocked"}}},
+        }
+        dropped = PRODUCTION_IDS.ips_dropped_state_keys(correlator)
+        evidence = PRODUCTION_IDS.connection_evidence(
+            "34.1.1.1", correlator, dropped_states=dropped,
+            aggregate_states=1, aggregate_complete=True)
+        self.assertIn(recent_key, dropped)
+        self.assertEqual((evidence["dropped_states"], evidence["all_ips_dropped"]),
+                         (0, False))
+
+    def test_recent_and_current_drops_keep_current_coverage_separate(self):
+        correlator = PRODUCTION_IDS.Correlator()
+        recent_key = ("tcp", "1.2.3.163", "443", "34.1.1.1", "55000")
+        current_key = ("tcp", "1.2.3.163", "443", "34.1.1.1", "55001")
+        for key, kind in ((recent_key, "recent"), (current_key, "current")):
+            connection = PRODUCTION_IDS.make_connection(
+                key, decision="pass", remote_started=False, inside="192.168.1.2:443")
+            if kind == "current":
+                correlator.current[key] = connection
+            correlator.flows[key] = {
+                "key": key, "kind": kind, "connection": connection,
+                "first": 1000.0, "last": 1000.0,
+                "alerts": {"1": {"1": {"sid": 1, "signature": "test", "severity": 1,
+                                       "count": 1, "action": "blocked"}}},
+            }
+        dropped = PRODUCTION_IDS.ips_dropped_state_keys(correlator)
+        evidence = PRODUCTION_IDS.connection_evidence(
+            "34.1.1.1", correlator, dropped_states=dropped,
+            aggregate_states=1, aggregate_complete=True)
+        self.assertEqual((evidence["dropped_states"], evidence["all_ips_dropped"]), (1, True))
 
     def test_incomplete_attribution_is_not_definitive_evidence(self):
         correlator = self.correlator_with_outcomes(1, total=1)

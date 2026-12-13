@@ -35,7 +35,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from support import REFERENCE, COLLECTOR, COMMON, EVIDENCE, PF, SUMMARY, THREATS, Geo, nat_state  # noqa: E402
+from support import REFERENCE, COLLECTOR, COMMON, EVIDENCE, IDS, PF, SUMMARY, THREATS, Geo, nat_state  # noqa: E402
 from collector_fixture import CollectorFixture  # noqa: E402
 
 
@@ -916,6 +916,17 @@ class ThreatRecorderTest(unittest.TestCase):
     def collector_sample(records):
         return flagged_sample(records)
 
+    def test_aggregate_completeness_fails_closed(self):
+        complete = {"quality": {"discovery": "exact", "attribution": "exact"}}
+        self.assertTrue(COLLECTOR.aggregate_evidence_complete(complete))
+        for sample in ({}, {"quality": {}}, {"quality": {"discovery": "exact"}},
+                       {"quality": {"discovery": "bounded", "attribution": "exact"}},
+                       {"quality": {"discovery": "exact", "attribution": "partial"}},
+                       {"quality": {"discovery": "exact", "attribution": "exact"},
+                        "skipped": {"af_translation": 1}}):
+            with self.subTest(sample=sample):
+                self.assertFalse(COLLECTOR.aggregate_evidence_complete(sample))
+
     def test_hostnames_are_loaded_once_per_recording(self):
         recorder = COLLECTOR.ThreatRecorder(":memory:")
         collector = mock.Mock()
@@ -936,6 +947,7 @@ class ThreatRecorderTest(unittest.TestCase):
                 mock.patch.object(COLLECTOR, "ips_dropped_state_keys",
                                   side_effect=[set(), {"next-cycle"}]) as dropped_states:
             sample = self.collector_sample(records)
+            sample["quality"] = {"discovery": "exact", "attribution": "exact"}
             recorder.update(sample, collector, now=0.0)
             collector.host_names.assert_called_once_with()
             self.assertEqual(connections.call_count, 2)
@@ -974,6 +986,7 @@ class ThreatRecorderTest(unittest.TestCase):
             records = PF.parse_states(nat_state(100, 100))
             with mock.patch.object(COLLECTOR, "threat_lists_for", lambda address, *args: ["Test list"]):
                 sample = self.collector_sample(records)
+                sample["quality"] = {"discovery": "exact", "attribution": "exact"}
                 recorder.update(sample, collector, now=0.0)
                 recorder.update(sample, collector, now=1.0)  # within the recording interval: skipped
                 recorder.update(sample, collector, now=COLLECTOR.THREAT_RECORD_SECONDS)
@@ -982,6 +995,38 @@ class ThreatRecorderTest(unittest.TestCase):
                              ("45.56.79.53", 2, ["Test list"], "passed", True))
             self.assertEqual(row["remote"]["hostname"], "scanner.example")
             self.assertEqual(row["remote"]["org"], "Example")
+
+    def test_unmatched_blocked_alert_does_not_downgrade_pf_aggregate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = COLLECTOR.ThreatRecorder(os.path.join(directory, "queue.db"))
+            collector = mock.Mock()
+            collector.local_addresses = {"1.2.3.163"}
+            collector.geo, collector.hostnames = None, None
+            collector.alerts.summary.return_value = None
+            collector.host_names.return_value = {}
+            collector.correlator = COLLECTOR.Correlator()
+            collector.crowdsec = COLLECTOR.CrowdSec()
+            collector.leases, collector.interfaces = {}, {}
+            key = IDS.outside_key("tcp", "1.2.3.163", 80, "45.56.79.53", 51234)
+            connection = IDS.make_connection(key, remote_started=True, inside="192.168.1.2:80",
+                                              bytes_in=10, bytes_out=2, seen=0)
+            collector.correlator.flows[key] = {
+                "key": key, "kind": "alert", "connection": connection,
+                "first": 0.0, "last": 0.0,
+                "alerts": {"1": {"1": {"sid": 1, "signature": "blocked", "severity": 1,
+                                       "count": 1, "action": "blocked"}}},
+            }
+            sample = self.collector_sample(PF.parse_states(nat_state(100, 100)))
+            sample["quality"] = {"discovery": "exact", "attribution": "exact"}
+            with mock.patch.object(COLLECTOR, "threat_lists_for", return_value=["Test list"]):
+                recorder.update(sample, collector, now=0.0, cutoff=0.0)
+                recorder.update(sample, collector, now=COLLECTOR.THREAT_RECORD_SECONDS, cutoff=0.0)
+            row = THREATS.listing(THREATS.connect(os.path.join(directory, "queue.db")), "all")["rows"][0]
+            self.assertEqual((row["disposition"], row["got_through"]), ("passed", False))
+            evidence = row["connection_evidence"]
+            self.assertEqual(evidence["dropped_states"], 0)
+            self.assertFalse(evidence["all_ips_dropped"])
+            self.assertTrue(evidence["ips_dropped"])
 
 
 class ThreatRecorderCommitTest(unittest.TestCase):

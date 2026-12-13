@@ -342,6 +342,50 @@ class ThreatQueueTest(unittest.TestCase):
                 row = THREATS.listing(db, "all")["rows"][0]
                 self.assertEqual((row["disposition"], row["got_through"]), ("passed", True))
 
+    def test_inconclusive_blocked_alert_does_not_downgrade_passed_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = THREATS.connect(os.path.join(directory, "cache.db"))
+            entry = self.observe(self.INBOUND)["108.188.77.155"]
+            inconclusive = {
+                "complete": False, "passed": False, "ips_dropped": True, "unknown": True,
+                "attribution_incomplete": False, "correlated_complete": False, "correlated_keys": 1,
+                "aggregate_states": 1, "dropped_states": 0, "aggregate_complete": True,
+                "aggregate_passed": False, "all_ips_dropped": False,
+            }
+            alert = {"key": "alert", "decision": None, "ips_dropped": True, "seen": 100}
+            for now in (100.0, 200.0, 300.0):
+                THREATS.record(db, {"108.188.77.155": {
+                    **entry, "disposition": "passed", "connections": [alert],
+                    "connection_evidence": inconclusive,
+                }}, now=now)
+                row = THREATS.listing(db, "all")["rows"][0]
+                self.assertEqual((row["disposition"], row["got_through"]), ("passed", False))
+                self.assertTrue(row["connection_evidence"]["ips_dropped"])
+
+    def test_inconclusive_alert_does_not_replace_confirmed_historical_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = THREATS.connect(os.path.join(directory, "cache.db"))
+            entry = self.observe(self.INBOUND)["108.188.77.155"]
+            passed = {
+                "complete": True, "passed": True, "ips_dropped": False, "unknown": False,
+                "attribution_incomplete": False, "correlated_complete": True, "correlated_keys": 1,
+                "aggregate_states": 1, "dropped_states": 0, "aggregate_complete": True,
+                "aggregate_passed": False, "all_ips_dropped": False,
+            }
+            THREATS.record(db, {"108.188.77.155": {
+                **entry, "disposition": "passed", "connections": [{"key": "pass", "decision": "pass"}],
+                "connection_evidence": passed,
+            }}, now=100.0)
+            inconclusive = {**passed, "complete": False, "passed": False, "ips_dropped": True,
+                            "unknown": True, "correlated_complete": False, "all_ips_dropped": False}
+            THREATS.record(db, {"108.188.77.155": {
+                **entry, "disposition": "passed", "connections": [{"key": "alert", "decision": None,
+                                                                     "ips_dropped": True}],
+                "connection_evidence": inconclusive,
+            }}, now=200.0)
+            row = THREATS.listing(db, "all")["rows"][0]
+            self.assertEqual((row["disposition"], row["got_through"]), ("passed", True))
+
     def test_legacy_bounded_history_is_not_migrated_as_complete(self):
         with tempfile.TemporaryDirectory() as directory:
             db = THREATS.connect(os.path.join(directory, "cache.db"))

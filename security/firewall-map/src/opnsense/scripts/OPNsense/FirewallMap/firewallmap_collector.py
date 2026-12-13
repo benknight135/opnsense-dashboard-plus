@@ -484,12 +484,7 @@ class ThreatRecorder:
                 return threat_lists_for(address, blocklists, reputation, correlator, collector.crowdsec)
 
             dropped_states = ips_dropped_state_keys(correlator)
-            quality = sample.get("quality") or {}
-            aggregate_complete = (
-                quality.get("discovery", "exact") == "exact"
-                and quality.get("attribution", "exact") == "exact"
-                and not sample.get("skipped")
-            )
+            aggregate_complete = aggregate_evidence_complete(sample)
             seen = contain_ips_drops(threats.observe_aggregates(sample, lists_for), correlator, dropped_states,
                                      aggregate_complete)
             seen.update(ips_drops(correlator, seen, self.last_wall, blocklists, reputation, collector.crowdsec))
@@ -535,6 +530,16 @@ class ThreatRecorder:
         if self.failing:
             log_notice("threat recording works again")
             self.failing = False
+
+
+def aggregate_evidence_complete(sample):
+    """Whether this sample can support an address-level PF coverage conclusion."""
+    quality = sample.get("quality")
+    return (
+        isinstance(quality, dict)
+        and quality.get("discovery") == "exact"
+        and quality.get("attribution") == "exact"
+        and not sample.get("skipped"))
 
 
 def idle(started, now=None, marker=REQUEST_MARKER, idle_seconds=IDLE_SECONDS):

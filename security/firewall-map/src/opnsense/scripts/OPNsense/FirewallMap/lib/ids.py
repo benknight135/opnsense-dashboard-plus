@@ -710,7 +710,7 @@ def connection_summary(address, correlator, names, interfaces, wall=None, index=
 
 
 def connection_evidence(address, correlator, index=None, dropped_states=None,
-                        aggregate_states=None, aggregate_complete=True):
+                        aggregate_states=None, aggregate_complete=False):
     """Outcome evidence for correlated connections and, when supplied, PF aggregate coverage."""
     keys = (index if index is not None else connection_keys(correlator)).get(address, [])
     if dropped_states is None:
@@ -736,13 +736,15 @@ def connection_evidence(address, correlator, index=None, dropped_states=None,
             dropped = True
         else:
             unknown = True
-    dropped_count = sum(1 for key in dropped_states if key[3] == address)
+    current_dropped_states = {key for key in dropped_states if key in correlator.current}
+    dropped_count = sum(1 for key in current_dropped_states if key[3] == address)
     correlated_complete = bool(keys) and not unknown
     all_ips_dropped = bool(keys) and dropped and not passed and not unknown
     aggregate_passed = aggregate_states is not None and aggregate_states > 0 and not keys and aggregate_complete
     if aggregate_states is not None:
         all_ips_dropped = (aggregate_states > 0 and aggregate_complete
-                           and dropped_count >= aggregate_states)
+                           and dropped_count >= aggregate_states
+                           and not passed and not unknown and not attribution_incomplete)
     return {
         "complete": correlated_complete,
         "correlated_complete": correlated_complete,
@@ -857,7 +859,7 @@ def ips_dropped_states(correlator, dropped_states=None):
     return counts
 
 
-def contain_ips_drops(seen, correlator, dropped_states=None, aggregate_complete=True):
+def contain_ips_drops(seen, correlator, dropped_states=None, aggregate_complete=False):
     """Passed entries whose every open state is a connection Suricata dropped become IPS drops.
 
     `seen` comes from the collector's per-remote summary, which counts every PF state as passed;

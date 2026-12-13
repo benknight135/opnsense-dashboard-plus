@@ -287,6 +287,7 @@ def _record(db, seen, now):
         stored = row[3] or "passed"
         previous_evidence = _connection_evidence(data)
         reliable_pass = previous_evidence["passed"] or evidence["passed"]
+        previous_all_dropped = previous_evidence["all_ips_dropped"]
         # Some traffic of the address got through. Rows recorded before 0.65 have no flag:
         # those filed as passed although every passed connection they kept was dropped by
         # Suricata's IPS (PF passed the handshake) are taken as IPS drops (issue #7).
@@ -297,7 +298,9 @@ def _record(db, seen, now):
             through = reliable_pass or (
                 data.get("got_through", not _only_ips_dropped(data))
                 if not evidence["all_ips_dropped"] else False)
-        if stored == "passed" and not through:
+        if (stored == "passed" and (evidence["all_ips_dropped"] or
+                                    (not explicit_evidence and not connections and previous_all_dropped))
+                and not reliable_pass):
             stored = "ips_dropped"
         data["got_through"] = through
         data["connection_evidence"] = {
