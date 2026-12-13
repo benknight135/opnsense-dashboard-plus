@@ -253,7 +253,7 @@ def _record(db, seen, now):
         connections = entry.get("connections") or []
         explicit_evidence = isinstance(entry.get("connection_evidence"), dict)
         evidence = _connection_evidence(entry)
-        through = (evidence["passed"] if evidence["complete"]
+        through = (evidence["passed"] if explicit_evidence
                    else _got_through(connections, disposition == "passed"))
         if disposition == "passed" and evidence["all_ips_dropped"] and not evidence["passed"]:
             disposition = "ips_dropped"
@@ -300,6 +300,7 @@ def _record(db, seen, now):
             "passed": reliable_pass,
             "ips_dropped": evidence["ips_dropped"],
             "unknown": evidence["unknown"],
+            "attribution_incomplete": evidence["attribution_incomplete"],
             "all_ips_dropped": evidence["all_ips_dropped"],
         }
         # a blocked attempt from an address that once got through adds its facts after the ones
@@ -338,6 +339,8 @@ def _record(db, seen, now):
 def _only_ips_dropped(data):
     """True when every connection with outcome evidence was dropped by Suricata."""
     connections = data.get("connections") or []
+    if any(item.get("attribution_incomplete") for item in connections):
+        return False
     relevant = [item for item in connections if item.get("decision") == "pass" or item.get("ips_dropped")]
     return bool(relevant) and all(item.get("ips_dropped") for item in relevant)
 
@@ -346,22 +349,30 @@ def _connection_evidence(data):
     """Normalize complete collector evidence, or conservatively derive visible evidence."""
     evidence = data.get("connection_evidence")
     if isinstance(evidence, dict):
+        unknown = bool(evidence.get("unknown"))
+        attribution_incomplete = bool(evidence.get("attribution_incomplete"))
+        complete = bool(evidence.get("complete")) and not unknown and not attribution_incomplete
         return {
-            "complete": bool(evidence.get("complete")),
+            "complete": complete,
             "passed": bool(evidence.get("passed")),
             "ips_dropped": bool(evidence.get("ips_dropped")),
-            "unknown": bool(evidence.get("unknown")),
-            "all_ips_dropped": bool(evidence.get("all_ips_dropped")),
+            "unknown": unknown,
+            "attribution_incomplete": attribution_incomplete,
+            "all_ips_dropped": bool(evidence.get("all_ips_dropped")) and complete,
         }
     connections = data.get("connections") or []
-    passed = any(item.get("decision") == "pass" and not item.get("ips_dropped") for item in connections)
+    passed = any(item.get("decision") == "pass" and not item.get("ips_dropped")
+                 and not item.get("attribution_incomplete") for item in connections)
     dropped = any(item.get("ips_dropped") for item in connections)
-    unknown = any(item.get("decision") != "pass" and not item.get("ips_dropped") for item in connections)
+    attribution_incomplete = any(item.get("attribution_incomplete") for item in connections)
+    unknown = attribution_incomplete or any(
+        item.get("decision") != "pass" and not item.get("ips_dropped") for item in connections)
     return {
-        "complete": bool(connections),
+        "complete": bool(connections) and not unknown,
         "passed": passed,
         "ips_dropped": dropped,
         "unknown": unknown,
+        "attribution_incomplete": attribution_incomplete,
         "all_ips_dropped": bool(connections) and dropped and not passed and not unknown,
     }
 
@@ -370,7 +381,8 @@ def _got_through(connections, fallback):
     """Whether a sample contains a connection that PF passed without an IPS drop."""
     if not connections:
         return fallback
-    return any(item.get("decision") == "pass" and not item.get("ips_dropped") for item in connections)
+    return any(item.get("decision") == "pass" and not item.get("ips_dropped")
+               and not item.get("attribution_incomplete") for item in connections)
 
 
 MAX_CONNECTIONS = 8

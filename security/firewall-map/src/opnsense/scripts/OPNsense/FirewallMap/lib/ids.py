@@ -195,7 +195,8 @@ class Correlator:
                         key, inside=inside, remote_started=matched["remote_started"],
                         bytes_in=matched["bytes_in"], bytes_out=matched["bytes_out"], age=matched["age"],
                         rule=matched["rule"], interface=matched["interface"],
-                        state=f"{matched['id']}/{matched['creator']}", decision="pass", source="state", seen=now)
+                        state=f"{matched['id']}/{matched['creator']}", decision="pass", source="state", seen=now,
+                        attribution_incomplete=bool(matched.get("sample_degraded") or matched["ambiguous"]))
             elif fallback in self.blocked:
                 key, kind, connection = fallback, "blocked", self.blocked[fallback]
             elif now - received < CORRELATION_RETRY_SECONDS:
@@ -206,6 +207,8 @@ class Correlator:
                 self.unmatched_samples = (self.unmatched_samples + [{
                     "time": alert["time"], "key": list(fallback), "signature": alert["signature"]}])[-20:]
                 key, kind, connection = fallback, "alert", self.alert_connection(fallback, alert, now)
+            if len(available) > 1:
+                connection["attribution_incomplete"] = True
             if kind != "alert":
                 self.stats[kind] += 1
             self._attach(key, kind, connection, alert, now)
@@ -651,7 +654,7 @@ def connection_keys(correlator):
     return index
 
 
-def connection_summary(address, correlator, names, interfaces, wall=None, index=None):
+def connection_summary(address, correlator, names, interfaces, wall=None, index=None, dropped_states=None):
     """The connections to one flagged address as PF sees them right now (plus any Suricata linked).
 
     Each carries both sides (inside host, public side, remote), the rule and interface that let it
@@ -660,7 +663,8 @@ def connection_summary(address, correlator, names, interfaces, wall=None, index=
     """
     wall = time.time() if wall is None else wall
     keys = (index if index is not None else connection_keys(correlator)).get(address, [])
-    dropped_states = _ips_dropped_state_keys(correlator)
+    if dropped_states is None:
+        dropped_states = ips_dropped_state_keys(correlator)
 
     def entries():
         for key in keys:
@@ -694,6 +698,8 @@ def connection_summary(address, correlator, names, interfaces, wall=None, index=
                 "decision": connection.get("decision"),
                 "ips_dropped": key in dropped_states or any(item.get("action") == "blocked" for item in signatures),
                 "source": connection.get("source"),
+                "attribution_incomplete": bool(connection.get("attribution_incomplete")
+                                               or key in correlator.ambiguous_keys),
                 "ids": sorted(signatures, key=lambda item: (item["severity"], -item["count"]))[:3],
             }
     # the busiest first, IDS-linked ones always kept
@@ -703,30 +709,38 @@ def connection_summary(address, correlator, names, interfaces, wall=None, index=
                      key=lambda item: (not item["ids"], -((item["bytes_in"] or 0) + (item["bytes_out"] or 0))))
 
 
-def connection_evidence(address, correlator, index=None):
+def connection_evidence(address, correlator, index=None, dropped_states=None):
     """Complete outcome evidence for one address, without the display connection limit."""
     keys = (index if index is not None else connection_keys(correlator)).get(address, [])
-    dropped_states = _ips_dropped_state_keys(correlator)
+    if dropped_states is None:
+        dropped_states = ips_dropped_state_keys(correlator)
     passed = dropped = unknown = False
+    attribution_incomplete = False
     for key in keys:
         connection = correlator.current.get(key) or (correlator.flows.get(key) or {}).get("connection") \
             or correlator.blocked[key]
+        uncertain = bool(connection.get("attribution_incomplete") or key in correlator.ambiguous_keys)
+        attribution_incomplete = attribution_incomplete or uncertain
         ips_dropped = key in dropped_states
         flow = correlator.flows.get(key)
         if flow:
             ips_dropped = ips_dropped or any(
                 item.get("action") == "blocked" for item in Correlator._alert_items(flow))
-        if connection.get("decision") == "pass" and not ips_dropped:
+        if uncertain:
+            dropped = dropped or ips_dropped
+            unknown = True
+        elif connection.get("decision") == "pass" and not ips_dropped:
             passed = True
         elif ips_dropped:
             dropped = True
         else:
             unknown = True
     return {
-        "complete": bool(keys),
+        "complete": bool(keys) and not unknown,
         "passed": passed,
         "ips_dropped": dropped,
         "unknown": unknown,
+        "attribution_incomplete": attribution_incomplete,
         "all_ips_dropped": bool(keys) and dropped and not passed and not unknown,
     }
 
@@ -796,12 +810,17 @@ def _ips_dropped_state_keys(correlator):
                 same_service = state_key[4] == flow_key[4]
             if same_service:
                 candidates.append(state_key)
-        if len(candidates) == 1:
+        if len(candidates) == 1 and candidates[0] not in correlator.ambiguous_keys:
             dropped.add(candidates[0])
     return dropped
 
 
-def ips_dropped_states(correlator):
+def ips_dropped_state_keys(correlator):
+    """Return IPS-dropped PF state keys for one correlation snapshot."""
+    return _ips_dropped_state_keys(correlator)
+
+
+def ips_dropped_states(correlator, dropped_states=None):
     """{remote address: open firewall states whose connection Suricata dropped (IPS)}.
 
     An inline IPS drops packets of a connection PF already passed (the handshake gets through,
@@ -809,20 +828,22 @@ def ips_dropped_states(correlator):
     service-side tuple is used when EVE and PF disagree about a translated source port.
     """
     counts = {}
-    for key in _ips_dropped_state_keys(correlator):
+    if dropped_states is None:
+        dropped_states = ips_dropped_state_keys(correlator)
+    for key in dropped_states:
         if key not in correlator.current:
             continue
         counts[key[3]] = counts.get(key[3], 0) + 1
     return counts
 
 
-def contain_ips_drops(seen, correlator):
+def contain_ips_drops(seen, correlator, dropped_states=None):
     """Passed entries whose every open state is a connection Suricata dropped become IPS drops.
 
     `seen` comes from the collector's per-remote summary, which counts every PF state as passed;
     an address is only passed when some of its traffic got through without an IPS drop.
     """
-    dropped = ips_dropped_states(correlator)
+    dropped = ips_dropped_states(correlator, dropped_states)
     for address, entry in seen.items():
         states = entry["inbound"] + entry["outbound"]
         if entry.get("disposition", "passed") == "passed" and states and dropped.get(address, 0) >= states:

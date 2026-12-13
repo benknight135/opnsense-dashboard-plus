@@ -84,7 +84,7 @@ from lib.crowdsec import CrowdSec, LOCAL_LIST as CROWDSEC_LOCAL_LIST
 from lib.config import interface_names, ranking_profiles as configured_profiles, settings, topology, widget_in_use
 from lib.ids import (
     ALERT_BACKLOG_BYTES, EVE_LOG, AlertTracker, Correlator, alert_summary, connection_evidence, connection_keys,
-    connection_summary, firewall_blocks,
+    connection_summary, firewall_blocks, ips_dropped_state_keys,
     contain_ips_drops, ips_drops,
 )
 from lib.leases import (
@@ -483,7 +483,8 @@ class ThreatRecorder:
             def lists_for(address):
                 return threat_lists_for(address, blocklists, reputation, correlator, collector.crowdsec)
 
-            seen = contain_ips_drops(threats.observe_aggregates(sample, lists_for), correlator)
+            dropped_states = ips_dropped_state_keys(correlator)
+            seen = contain_ips_drops(threats.observe_aggregates(sample, lists_for), correlator, dropped_states)
             seen.update(ips_drops(correlator, seen, self.last_wall, blocklists, reputation, collector.crowdsec))
             seen.update(firewall_blocks(correlator, seen, self.last_wall, blocklists, reputation, collector.crowdsec))
             if collector.geo is not None and seen:
@@ -497,8 +498,9 @@ class ThreatRecorder:
                 if ban:
                     entry["crowdsec"] = {key: ban[key] for key in ("reason", "origin", "type", "until")}
                 entry["connections"] = connection_summary(address, correlator, names, collector.interfaces,
-                                                          index=index)
-                entry["connection_evidence"] = connection_evidence(address, correlator, index=index)
+                                                          index=index, dropped_states=dropped_states)
+                entry["connection_evidence"] = connection_evidence(
+                    address, correlator, index=index, dropped_states=dropped_states)
             threats.record(self.db, seen)
             # hourly by age; at once when a burst of flagged addresses overfills history
             over = self.db.execute("SELECT count(*) FROM threats").fetchone()[0] > threats.KEEP_ROWS + threats.KEEP_TOUCHED

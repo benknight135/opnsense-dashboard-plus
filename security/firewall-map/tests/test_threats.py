@@ -297,6 +297,40 @@ class ThreatQueueTest(unittest.TestCase):
             row = next(item for item in THREATS.listing(db, "all")["rows"] if item["address"] == "34.1.1.1")
             self.assertEqual((row["disposition"], row["got_through"]), ("ips_dropped", False))
 
+    def test_incomplete_pf_attribution_is_not_definitive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = THREATS.connect(os.path.join(directory, "cache.db"))
+            entry = self.observe(self.INBOUND)["108.188.77.155"]
+            incomplete_drop = {
+                "key": "degraded-drop", "decision": "pass", "ips_dropped": True,
+                "attribution_incomplete": True, "seen": 100,
+            }
+            THREATS.record(db, {"108.188.77.155": {
+                **entry, "disposition": "passed", "connections": [incomplete_drop],
+                "connection_evidence": {
+                    "complete": False, "passed": False, "ips_dropped": True, "unknown": True,
+                    "attribution_incomplete": True, "all_ips_dropped": False,
+                },
+            }}, now=100.0)
+            row = THREATS.listing(db, "all")["rows"][0]
+            self.assertEqual((row["disposition"], row["got_through"]), ("passed", False))
+            self.assertFalse(row["connection_evidence"]["complete"])
+            self.assertTrue(row["connection_evidence"]["attribution_incomplete"])
+
+            incomplete_pass = {
+                "key": "ambiguous-pass", "decision": "pass", "ips_dropped": False,
+                "attribution_incomplete": True, "seen": 200,
+            }
+            THREATS.record(db, {"34.1.1.1": {
+                **entry, "disposition": "passed", "connections": [incomplete_pass],
+                "connection_evidence": {
+                    "complete": False, "passed": False, "ips_dropped": False, "unknown": True,
+                    "attribution_incomplete": True, "all_ips_dropped": False,
+                },
+            }}, now=200.0)
+            row = next(item for item in THREATS.listing(db, "all")["rows"] if item["address"] == "34.1.1.1")
+            self.assertEqual((row["disposition"], row["got_through"]), ("passed", False))
+
     def test_legacy_got_through_is_corrected_only_by_complete_drop_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
             db = THREATS.connect(os.path.join(directory, "cache.db"))

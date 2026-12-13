@@ -928,15 +928,23 @@ class ThreatRecorderTest(unittest.TestCase):
         collector.host_names.return_value = names
         records = PF.parse_states(nat_state(100, 100) + nat_state(100, 100).replace("45.56.79.53", "34.1.1.1"))
         with mock.patch.object(COLLECTOR, "threat_lists_for", return_value=["Test list"]), \
-                mock.patch.object(COLLECTOR, "connection_summary", return_value=[]) as connections:
+                mock.patch.object(COLLECTOR, "connection_summary", return_value=[]) as connections, \
+                mock.patch.object(COLLECTOR, "connection_evidence", return_value={
+                    "complete": False, "passed": False, "ips_dropped": False, "unknown": True,
+                    "attribution_incomplete": False, "all_ips_dropped": False,
+                }), \
+                mock.patch.object(COLLECTOR, "ips_dropped_state_keys",
+                                  side_effect=[set(), {"next-cycle"}]) as dropped_states:
             sample = self.collector_sample(records)
             recorder.update(sample, collector, now=0.0)
             collector.host_names.assert_called_once_with()
             self.assertEqual(connections.call_count, 2)
             self.assertTrue(all(call.args[2] is names for call in connections.call_args_list))
+            self.assertEqual(dropped_states.call_count, 1)
             recorder.update(sample, collector, now=1.0)
             collector.host_names.assert_called_once_with()
             recorder.update(sample, collector, now=COLLECTOR.THREAT_RECORD_SECONDS)
+            self.assertEqual(dropped_states.call_count, 2)
             self.assertEqual(collector.host_names.call_count, 2)
         recorder.db.close()
 

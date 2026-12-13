@@ -542,6 +542,37 @@ class CorrelationTest(unittest.TestCase):
         (connection,) = IDS.connection_summary("57.129.119.189", correlator, {}, {}, wall=1000.0)
         self.assertTrue(connection["ips_dropped"])
 
+    def test_degraded_collector_match_keeps_connection_evidence_incomplete(self):
+        key = IDS.outside_key("tcp", "1.2.3.163", 443, "57.129.119.189", 29898)
+        match = {key: {
+            "kind": 2, "inside": "192.168.40.59", "inside_port": 80, "id": 14, "creator": 2,
+            "ambiguous": False, "sample_degraded": True, "age": 5, "bytes_in": 532, "bytes_out": 60,
+            "remote_started": True, "interface": "igc0", "rule": "http",
+        }}
+        correlator = IDS.Correlator()
+        correlator.add_alert({**self.alert("1.2.3.163", 443, "57.129.119.189", 29898),
+                              "action": "blocked"}, 1000.0)
+        correlator.resolve_collector_matches(match, self.LOCAL, 1000.0)
+        evidence = PRODUCTION_IDS.connection_evidence("57.129.119.189", correlator)
+        self.assertEqual((evidence["complete"], evidence["ips_dropped"], evidence["unknown"],
+                          evidence["attribution_incomplete"], evidence["all_ips_dropped"]),
+                         (False, True, True, True, False))
+
+    def test_ambiguous_collector_match_is_not_a_reliable_pass(self):
+        key = IDS.outside_key("tcp", "1.2.3.163", 443, "57.129.119.189", 29898)
+        match = {key: {
+            "kind": 1, "inside": "192.168.40.59", "inside_port": 80, "id": 14, "creator": 2,
+            "ambiguous": True, "age": 5, "bytes_in": 532, "bytes_out": 60,
+            "remote_started": True, "interface": "igc0", "rule": "http",
+        }}
+        correlator = IDS.Correlator()
+        correlator.add_alert(self.alert("1.2.3.163", 443, "57.129.119.189", 29898), 1000.0)
+        correlator.resolve_collector_matches(match, self.LOCAL, 1000.0)
+        evidence = PRODUCTION_IDS.connection_evidence("57.129.119.189", correlator)
+        self.assertEqual((evidence["complete"], evidence["passed"], evidence["unknown"],
+                          evidence["attribution_incomplete"]),
+                         (False, False, True, True))
+
     def test_ips_drop_does_not_override_an_unrelated_pf_state_for_same_remote(self):
         correlator = IDS.Correlator()
         state_key = IDS.outside_key("tcp", "1.2.3.163", 443, "162.217.103.70", 55000)
@@ -786,6 +817,15 @@ class ConnectionSelectionTest(unittest.TestCase):
         self.assertEqual(len(summary), PRODUCTION_IDS.MAX_SNAPSHOT_CONNECTIONS)
         self.assertEqual((evidence["complete"], evidence["passed"], evidence["all_ips_dropped"]),
                          (True, False, True))
+
+    def test_incomplete_attribution_is_not_definitive_evidence(self):
+        correlator = self.correlator_with_outcomes(1, total=1)
+        key = next(iter(correlator.current))
+        correlator.current[key]["attribution_incomplete"] = True
+        evidence = PRODUCTION_IDS.connection_evidence("34.1.1.1", correlator)
+        self.assertEqual((evidence["complete"], evidence["passed"], evidence["ips_dropped"],
+                          evidence["unknown"], evidence["all_ips_dropped"]),
+                         (False, False, True, True, False))
 
     def test_bounded_selection_matches_stable_full_ranking(self):
         for size in (0, 3, 6, 100):
