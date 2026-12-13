@@ -250,6 +250,10 @@ def _record(db, seen, now):
         disposition = entry.get("disposition") or "passed"
         if disposition not in DISPOSITIONS:
             disposition = "passed"
+        connections = entry.get("connections") or []
+        through = _got_through(connections, disposition == "passed")
+        if disposition == "passed" and connections and not through and _only_ips_dropped(entry):
+            disposition = "ips_dropped"
         if row is None:
             data = {**entry, "inbound": entry["inbound"] > 0, "outbound": entry["outbound"] > 0,
                     "peak_bytes": entry["bytes"]}
@@ -257,7 +261,7 @@ def _record(db, seen, now):
             data.pop("youngest")
             data.pop("status_hint", None)
             data.pop("disposition", None)
-            data["got_through"] = disposition == "passed"
+            data["got_through"] = through
             status = "new"
             data["connections"] = merge_connections([], entry.get("connections") or [])
             data["remote"] = entry.get("remote") or {}
@@ -275,7 +279,7 @@ def _record(db, seen, now):
         # Some traffic of the address got through. Rows recorded before 0.65 have no flag:
         # those filed as passed although every passed connection they kept was dropped by
         # Suricata's IPS (PF passed the handshake) are taken as IPS drops (issue #7).
-        through = disposition == "passed" or data.get("got_through", not _only_ips_dropped(data))
+        through = data.get("got_through", not _only_ips_dropped(data)) or through
         if stored == "passed" and not through:
             stored = "ips_dropped"
         data["got_through"] = through
@@ -313,9 +317,17 @@ def _record(db, seen, now):
 
 
 def _only_ips_dropped(data):
-    """True when the connections kept with a row show only passed traffic Suricata dropped."""
-    passed = [item for item in data.get("connections") or [] if item.get("decision") == "pass"]
-    return bool(passed) and all(item.get("ips_dropped") for item in passed)
+    """True when every connection with outcome evidence was dropped by Suricata."""
+    connections = data.get("connections") or []
+    relevant = [item for item in connections if item.get("decision") == "pass" or item.get("ips_dropped")]
+    return bool(relevant) and all(item.get("ips_dropped") for item in relevant)
+
+
+def _got_through(connections, fallback):
+    """Whether a sample contains a connection that PF passed without an IPS drop."""
+    if not connections:
+        return fallback
+    return any(item.get("decision") == "pass" and not item.get("ips_dropped") for item in connections)
 
 
 MAX_CONNECTIONS = 8

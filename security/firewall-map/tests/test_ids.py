@@ -499,6 +499,49 @@ class CorrelationTest(unittest.TestCase):
         seen = PRODUCTION_IDS.contain_ips_drops(seen, correlator)
         self.assertEqual(seen["91.92.40.236"]["disposition"], "ips_dropped")
 
+    def test_unmatched_blocked_alert_marks_unique_pf_state_as_dropped(self):
+        state_key = IDS.outside_key("tcp", "80.193.44.85", 80, "57.129.119.189", 29898)
+        match = {state_key: {
+            "kind": 1, "inside": "192.168.40.59", "inside_port": 80, "id": 14, "creator": 2,
+            "ambiguous": False, "age": 5, "bytes_in": 532, "bytes_out": 60, "remote_started": True,
+            "interface": "igc0", "rule": "http",
+        }}
+        correlator = IDS.Correlator()
+        correlator.forwards = [{
+            "interface": "igc0", "protocols": {"tcp"}, "ports": [(80, 80)],
+            "target": "192.168.40.59", "target_port": "80", "description": "HTTP",
+        }]
+        correlator.observe_collector_matches(match, 1000.0)
+        alert = self.alert("57.129.119.189", 29898, "192.168.40.59", 80)
+        alert["action"] = "blocked"
+        correlator.add_alert(alert, 1000.0)
+        correlator.resolve_collector_matches({}, self.LOCAL, 1000.0 + IDS.CORRELATION_RETRY_SECONDS + 1)
+
+        seen = {"57.129.119.189": {
+            **self.passed_entry(1)["162.217.103.70"],
+            "connections": IDS.connection_summary("57.129.119.189", correlator, {}, {}, wall=1000.0),
+        }}
+        self.assertEqual(IDS.ips_dropped_states(correlator), {"57.129.119.189": 1})
+        self.assertTrue(any(item["key"] == "|".join(state_key) and item["ips_dropped"]
+                            for item in seen["57.129.119.189"]["connections"]))
+        seen = PRODUCTION_IDS.contain_ips_drops(seen, correlator)
+        self.assertEqual(seen["57.129.119.189"]["disposition"], "ips_dropped")
+
+    def test_recent_collector_match_marks_unmatched_blocked_alert_as_dropped(self):
+        key = IDS.outside_key("tcp", "1.2.3.163", 443, "57.129.119.189", 29898)
+        match = {key: {
+            "kind": 2, "inside": "192.168.40.59", "inside_port": 80, "id": 14, "creator": 2,
+            "ambiguous": False, "age": 5, "bytes_in": 532, "bytes_out": 60, "remote_started": True,
+            "interface": "igc0", "rule": "http",
+        }}
+        correlator = IDS.Correlator()
+        correlator.add_alert({**self.alert("1.2.3.163", 443, "57.129.119.189", 29898),
+                              "action": "blocked"}, 1000.0)
+        correlator.resolve_collector_matches(match, self.LOCAL, 1000.0)
+        self.assertEqual(correlator.flows[key]["kind"], "recent")
+        (connection,) = IDS.connection_summary("57.129.119.189", correlator, {}, {}, wall=1000.0)
+        self.assertTrue(connection["ips_dropped"])
+
     def test_ips_drop_does_not_override_an_unrelated_pf_state_for_same_remote(self):
         correlator = IDS.Correlator()
         state_key = IDS.outside_key("tcp", "1.2.3.163", 443, "162.217.103.70", 55000)

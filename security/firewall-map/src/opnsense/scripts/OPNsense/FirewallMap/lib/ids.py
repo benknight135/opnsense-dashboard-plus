@@ -660,6 +660,7 @@ def connection_summary(address, correlator, names, interfaces, wall=None, index=
     """
     wall = time.time() if wall is None else wall
     keys = (index if index is not None else connection_keys(correlator)).get(address, [])
+    dropped_states = _ips_dropped_state_keys(correlator)
 
     def entries():
         for key in keys:
@@ -691,7 +692,7 @@ def connection_summary(address, correlator, names, interfaces, wall=None, index=
                 "kind": flow["kind"] if flow else ("current" if key in correlator.current else "blocked"),
                 # the firewall's decision and Suricata's are separate facts
                 "decision": connection.get("decision"),
-                "ips_dropped": any(item.get("action") == "blocked" for item in signatures),
+                "ips_dropped": key in dropped_states or any(item.get("action") == "blocked" for item in signatures),
                 "source": connection.get("source"),
                 "ids": sorted(signatures, key=lambda item: (item["severity"], -item["count"]))[:3],
             }
@@ -740,21 +741,26 @@ def _ips_dropped_state_keys(correlator):
 
     The remote port is not stable across the PF and EVE views of a translated connection.
     Match it only after the protocol, remote address, inside endpoint and service side agree;
-    requiring one candidate prevents an alert from changing an unrelated state for the same
-    remote address.
+    a missing inside endpoint is acceptable only when that still leaves one candidate. This
+    allows an unmatched alert to use a current or recent collector-correlated state without
+    changing an unrelated state for the same remote address.
     """
     dropped = set()
+    states = dict(correlator.current)
+    for key, flow in correlator.flows.items():
+        if flow["kind"] in ("current", "ambiguous", "recent") and flow["connection"].get("decision") == "pass":
+            states.setdefault(key, flow["connection"])
     for flow_key, flow in correlator.flows.items():
         if not any(item.get("action") == "blocked" for item in Correlator._alert_items(flow)):
             continue
         candidates = []
         flow_connection = flow["connection"]
         flow_inside = flow_connection.get("inside")
-        for state_key, state_connection in correlator.current.items():
+        for state_key, state_connection in states.items():
             if state_key[0] != flow_key[0] or state_key[3] != flow_key[3]:
                 continue
             state_inside = state_connection.get("inside")
-            if flow_inside != state_inside:
+            if flow_inside and flow_inside != state_inside:
                 continue
             if flow_connection.get("remote_started"):
                 same_service = state_key[2] == flow_key[2]
@@ -776,6 +782,8 @@ def ips_dropped_states(correlator):
     """
     counts = {}
     for key in _ips_dropped_state_keys(correlator):
+        if key not in correlator.current:
+            continue
         counts[key[3]] = counts.get(key[3], 0) + 1
     return counts
 

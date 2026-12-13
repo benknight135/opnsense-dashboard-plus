@@ -280,6 +280,23 @@ class ThreatQueueTest(unittest.TestCase):
                                                    "connections": [dropped]}}, now=300.0)
             self.assertEqual(THREATS.listing(db)["rows"][0]["disposition"], "passed")
 
+    def test_connection_evidence_controls_passed_and_ips_dropped_outcomes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = THREATS.connect(os.path.join(directory, "cache.db"))
+            entry = self.observe(self.INBOUND)["108.188.77.155"]
+            passed = {"key": "passed", "decision": "pass", "ips_dropped": False, "seen": 100}
+            dropped = {"key": "dropped", "decision": None, "ips_dropped": True, "seen": 100}
+            THREATS.record(db, {"108.188.77.155": {
+                **entry, "disposition": "passed", "connections": [passed, dropped]}}, now=100.0)
+            row = THREATS.listing(db)["rows"][0]
+            self.assertEqual((row["disposition"], row["got_through"]), ("passed", True))
+            self.assertEqual({item["key"] for item in row["connections"]}, {"passed", "dropped"})
+
+            THREATS.record(db, {"34.1.1.1": {
+                **entry, "disposition": "passed", "connections": [dropped]}}, now=200.0)
+            row = next(item for item in THREATS.listing(db, "all")["rows"] if item["address"] == "34.1.1.1")
+            self.assertEqual((row["disposition"], row["got_through"]), ("ips_dropped", False))
+
     def test_rows_misfiled_as_passed_before_the_fix_become_ips_drops(self):
         # issue #7: before 0.65 an open PF state filed an address as passed even when
         # Suricata's IPS dropped the connection
